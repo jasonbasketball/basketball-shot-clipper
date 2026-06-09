@@ -1,0 +1,15 @@
+{
+  "name": "basketballshotclipper",
+  "version": "1.0.0",
+  "description": "HarmonyOS auto basketball shot clipper",
+  "private": true,
+  "scripts": {
+    "build": "hvigorw clean assembleHap --no-daemon",
+    "assembleApp": "hvigorw clean assembleApp --no-daemon"
+  },
+  "devDependencies": {
+    "@ohos/hypium": "1.0.21",
+    "@ohos/hvigor-ohos-plugin": "5.0.5.300",
+    "@ohos/hvigor": "5.0.5"
+  }
+}

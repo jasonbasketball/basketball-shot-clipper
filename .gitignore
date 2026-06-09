@@ -1,0 +1,41 @@
+# Build artifacts
+desktop/dist/
+desktop/build-electron/
+desktop/.electron-dist/
+desktop/packaging/python-embed/win-py/
+desktop/packaging/ffmpeg.zip
+desktop/packaging/ffmpeg.exe
+desktop/packaging/ffprobe.exe
+desktop/node_modules/
+desktop/dist-electron-build/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Models (too large for git)
+yolov8n.pt
+yolov8x.pt
+models/*.pt
+
+# Large generated outputs
+basketball_shot_outputs_*/
+output/
+analysis_runs/
+!basketball_shot_outputs_*/metadata.json
+!basketball_shot_outputs_*/shot_*.mp4
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Logs
+*.log
+desktop/packaging/python-embed/python-embed.zip

@@ -1,0 +1,21 @@
+{
+  "source_video": "/mnt/d/basketball_acceptance_120s.mp4",
+  "fps": 29.99167129372571,
+  "duration": 120.06666666666666,
+  "method": "yolo_ball",
+  "total_shots": 0,
+  "clips": 0,
+  "concatenated_video_path": null,
+  "shots": [],
+  "analysis_run": {
+    "run_id": "basketball_acceptance_120s",
+    "source_video": "/mnt/d/basketball_acceptance_120s.mp4",
+    "display_name": "basketball_acceptance_120s",
+    "status": "completed",
+    "total_shots": 0,
+    "output_dir": "nearest_hoop_acceptance_120s_v8_full",
+    "concatenated_video_path": null,
+    "clusters": [],
+    "clips": []
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "name": "basketball-shot-clipper-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run build:renderer && npm run build:electron",
+    "build:renderer": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "package": "npm run build && electron-builder --dir",
+    "copy:installer:d": "node scripts/copy-installer-to-d.mjs",
+    "dist": "npm run build && electron-builder --win nsis && npm run copy:installer:d",
+    "test": "vitest run"
+  },
+  "main": "build-electron/electron/main.js",
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.0.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "electron": "^31.0.2",
+    "electron-builder": "^24.13.3",
+    "jsdom": "^24.1.1",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.0",
+    "vitest": "^2.0.5"
+  },
+  "build": {
+    "appId": "com.hephaestus.basketball-shot-clipper",
+    "productName": "Basketball Shot Clipper",
+    "files": [
+      "dist/**/*",
+      "build-electron/**/*",
+      "package.json"
+    ],
+    "extraMetadata": {
+      "main": "build-electron/electron/main.js",
+      "type": "commonjs"
+    },
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend"
+      },
+      {
+        "from": "packaging/python-embed",
+        "to": "python-embed"
+      },
+      {
+        "from": "../models",
+        "to": "python/models"
+      },
+      {
+        "from": "../yolov8n.pt",
+        "to": "python/yolov8n.pt"
+      },
+      {
+        "from": "../yolov8x.pt",
+        "to": "python/yolov8x.pt"
+      },
+      {
+        "from": "../src",
+        "to": "python/src"
+      },
+      {
+        "from": "../config.yaml",
+        "to": "python/config.yaml"
+      },
+      {
+        "from": "../requirements.txt",
+        "to": "python-embed/requirements.txt"
+      }
+    ],
+    "directories": {
+      "buildResources": "buildResources"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "shortcutName": "Basketball Shot Clipper"
+    }
+  }
+}

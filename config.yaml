@@ -1,0 +1,35 @@
+# 模型配置
+models:
+  shot_detector: "models/basketball_shot.pt"
+  player_detector: "yolov8n.pt"
+  confidence_threshold: 0.25
+
+# 进球检测
+shot_detection:
+  method: "yolo_ball"
+  sample_every: 2
+
+# 球员追踪
+player_tracking:
+  tracker: "bytetrack"
+  min_detection_confidence: 0.5
+  frame_step: 15
+
+# 球衣号码识别
+jersey_number:
+  enabled: false
+  method: "easyocr"
+
+# 片段截取
+clip_extraction:
+  before_seconds: 3.0
+  after_seconds: 3.0
+  min_clip_duration: 1.0
+  output_codec: "h264"
+  output_fps: 30
+
+# 输出
+output:
+  base_dir: "./output"
+  organize_by_player: true
+  unknown_player_dir: "unknown"

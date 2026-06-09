@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Basketball shot auto clipper"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Auto detect and clip basketball made shots"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Basketball Shot Clipper"
+    },
+    {
+      "name": "permission_media",
+      "value": "Need media access to read and save basketball videos"
+    }
+  ]
+}

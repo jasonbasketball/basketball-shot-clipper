@@ -1,0 +1,2 @@
+# Standard obfuscation rules placeholder
+-disable-obfuscation
