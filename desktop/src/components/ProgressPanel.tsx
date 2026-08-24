@@ -7,6 +7,8 @@ type ProgressPanelProps = {
   concatenatedVideoPath?: string | null
   onOpenOutputDirectory?: () => void | Promise<void>
   onOpenConcatenatedVideo?: () => void | Promise<void>
+  onRecalibrate?: () => void
+  canRecalibrate?: boolean
 }
 
 
@@ -19,6 +21,8 @@ export function ProgressPanel({
   concatenatedVideoPath,
   onOpenOutputDirectory,
   onOpenConcatenatedVideo,
+  onRecalibrate,
+  canRecalibrate,
 }: ProgressPanelProps) {
   const percent = Math.max(0, Math.min(100, Math.round(progressPercent)))
   const statusLabelMap: Record<string, string> = {
@@ -30,16 +34,17 @@ export function ProgressPanel({
   const statusLabel = statusLabelMap[status] ?? status
 
   const phaseSteps = [
+    { label: '相机分析', threshold: 2 },
+    { label: '篮筐定位', threshold: 5 },
     { label: '进球检测', threshold: 8 },
-    { label: '球员追踪', threshold: 58 },
-    { label: '片段提取', threshold: 84 },
-    { label: '输出完成', threshold: 99 },
+    { label: '片段提取', threshold: 58 },
+    { label: '拼接输出', threshold: 96 },
   ]
 
   return (
     <section className="panel progress-panel">
       <div className="progress-header">
-        <h2>剪辑进度</h2>
+        <h2><span className="bar" />剪辑进度</h2>
         <span className={`status-pill status-pill-${status}`}>{statusLabel}</span>
       </div>
 
@@ -59,10 +64,13 @@ export function ProgressPanel({
 
       <p className="progress-caption">{percent}% · {stage}</p>
       <ul className="phase-list">
-        {phaseSteps.map((step) => {
+        {phaseSteps.map((step, index) => {
           const isDone = percent >= step.threshold
+          const nextThreshold = index + 1 < phaseSteps.length ? phaseSteps[index + 1].threshold : 100
+          const isActive = !isDone && status === 'running' && percent >= (index === 0 ? 0 : phaseSteps[index].threshold)
+            && percent < nextThreshold
           return (
-            <li key={step.label} className={`phase-chip ${isDone ? 'is-done' : ''}`}>
+            <li key={step.label} className={`phase-chip ${isDone ? 'is-done' : ''} ${isActive ? 'is-active' : ''}`}>
               {step.label}
             </li>
           )
@@ -88,6 +96,15 @@ export function ProgressPanel({
           onClick={onOpenConcatenatedVideo}
         >
           打开复盘视频
+        </button>
+        <button
+          className="secondary-button"
+          type="button"
+          disabled={!canRecalibrate || !onRecalibrate}
+          onClick={onRecalibrate}
+          title="删除当前视频的标定, 重新弹出标定对话框"
+        >
+          重新选择 ROI
         </button>
       </div>
     </section>

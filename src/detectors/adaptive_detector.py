@@ -1,0 +1,511 @@
+"""进球检测 v2 — 自适应检测器 (adaptive)
+
+目标: 在 v1 (net_ripple) 基础上同时解决两个痛点:
+1. 误报 — 引入 ONNX 球模型二次验证: 真进球窗口内必须看到球向筐/入筐,
+   纯人手蹭网、无球扰动被剔除。
+2. 动态机位视频无法剪辑 — 相机自运动检测 + 篮筐跟踪 + 运动补偿帧差:
+   手持/移动镜头下网 ROI 随筐移动, 扣除全局平移后再算网动能量。
+
+固定机位路径与 v1 完全一致 (候选生成直接复用 NetRippleDetector,
+不改变任何已调优阈值), 只在候选之上叠加球验证 -> 零回归风险。
+
+不依赖 torch: ONNX 模型 + onnxruntime; 模型缺失时自动跳过球验证
+(行为退化为 v1), 不影响可用性。
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger("basketball_clipper")
+
+try:
+    from .onnx_yolo import (
+        BALL_CLASSES,
+        BALL_IN_BASKET_CLASS,
+        load_ball_detector,
+        load_hoop_detector,
+    )
+    _ONNX_AVAILABLE = True
+except Exception:  # pragma: no cover - onnxruntime 缺失
+    _ONNX_AVAILABLE = False
+
+from .net_ripple_detector import (
+    DIFF_THR,
+    ENERGY_OVERRIDE,
+    NetRippleDetector,
+    ShotEvent as RippleShotEvent,
+)
+
+
+@dataclass
+class ShotEvent:
+    frame_idx: int
+    timestamp: float
+    confidence: float
+    method: str = "adaptive"
+    detail: dict | None = None
+
+
+# ---- 动态机位常数 ----
+REF_NET_H = 34.0          # 参考网高 (lqsp 标定网 34px), 用于阈值缩放
+TRAVEL_MIN = 25.0
+DOWN_MIN = 12.0
+RATIO_MIN = 0.5
+MIN_GAP = 2.0
+BALL_WINDOW_BEFORE = 1.3
+BALL_WINDOW_AFTER = 0.5
+
+# 灵敏度预设
+#   ball_mode: "gate"=无球即剔除, "score"=仅调整置信度, "off"=关闭
+#   conf_floor: gate 模式下, 置信度低于此值的候选必须有球才保留
+SENSITIVITY_PRESETS = {
+    "strict":    {"ball_mode": "gate", "conf_floor": 0.999, "peak_k": 7.0},
+    "balanced":  {"ball_mode": "gate", "conf_floor": 0.985, "peak_k": 6.0},
+    "sensitive": {"ball_mode": "score", "conf_floor": 0.0, "peak_k": 5.0},
+}
+
+MOTION_STATIC_P50 = 1.2     # 相邻抽样帧平移中位数 < 1.2px -> 固定机位
+MOTION_DYNAMIC_FRAC = 0.18  # >3px 帧对占比超过 18% -> 动态机位
+
+
+class AdaptiveDetector:
+    """自适应进球检测器。
+
+    segments 语义与 net_ripple 相同: [(until_seconds|None, net_roi(x1,y1,x2,y2))]。
+    固定机位时直接用这些 ROI (与 v1 一致); 动态机位时用篮筐跟踪取代静态 ROI。
+    """
+
+    def __init__(self, segments: Optional[List] = None, models_dir: str = ".",
+                 sensitivity: str = "balanced"):
+        self.segments_input = [(u, tuple(int(v) for v in roi)) for u, roi in (segments or [])]
+        self.models_dir = models_dir
+        preset = SENSITIVITY_PRESETS.get(sensitivity, SENSITIVITY_PRESETS["balanced"])
+        self.ball_mode = preset["ball_mode"]
+        self.conf_floor = preset["conf_floor"]
+        self.peak_k = preset["peak_k"]
+        self.sensitivity = sensitivity
+        self.camera_mode = "static"
+        self._hoop_model = None
+        self._ball_model = None
+        self._models_loaded = False
+        # 兼容 pipeline 的 segments 属性
+        self.segments = [{"until": u, "net": r} for u, r in self.segments_input]
+
+    # ================= 模型懒加载 =================
+    def _ensure_models(self):
+        if self._models_loaded or not _ONNX_AVAILABLE:
+            return
+        try:
+            self._hoop_model = load_hoop_detector(self.models_dir, conf=0.28)
+        except Exception as e:
+            logger.warning("hoop ONNX load failed: %s", e)
+        try:
+            self._ball_model = load_ball_detector(self.models_dir, conf=0.30)
+        except Exception as e:
+            logger.warning("ball ONNX load failed: %s", e)
+        self._models_loaded = True
+        logger.info("ONNX models: hoop=%s ball=%s",
+                    "ok" if self._hoop_model else "missing",
+                    "ok" if self._ball_model else "missing")
+
+    # ================= 相机运动分类 =================
+    def _classify_camera(self, video_path: str, fps: float, total_frames: int,
+                         progress_callback=None) -> str:
+        cap = cv2.VideoCapture(video_path)
+        step = max(1, int(fps / 4))  # 4fps 抽样
+        shifts: List[float] = []
+        prev_small = None
+        idx = 0
+        n_checked = 0
+        max_checks = 400
+        while idx < total_frames and n_checked < max_checks:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = cap.read()
+            if not ok:
+                break
+            small = cv2.cvtColor(cv2.resize(frame, (480, 272)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if prev_small is not None:
+                shift, _resp = cv2.phaseCorrelate(prev_small, small)
+                mag = float(np.hypot(shift[0] * 2.0, shift[1] * 2.0))
+                shifts.append(mag)
+                n_checked += 1
+            prev_small = small
+            idx += step
+            if progress_callback and n_checked % 50 == 0:
+                progress_callback(n_checked, max_checks)
+        cap.release()
+        if not shifts:
+            return "static"
+        arr = np.array(shifts)
+        p50 = float(np.median(arr))
+        frac_big = float((arr > 3.0).mean())
+        mode = "static" if (p50 < MOTION_STATIC_P50 and frac_big < MOTION_DYNAMIC_FRAC) else "dynamic"
+        logger.info("camera motion: p50=%.2fpx frac>3px=%.2f -> %s", p50, frac_big, mode)
+        return mode
+
+    # ================= 球验证 =================
+    def _verify_ball(self, video_path: str, fps: float, peak_frame: int,
+                     roi_at) -> Tuple[float, str]:
+        """窗口内找球。返回 (得分0~1, 证据)。模型缺失 -> (0.5, 'no_model')。"""
+        self._ensure_models()
+        if self._ball_model is None:
+            return 0.5, "no_model"
+        f0 = max(0, int(peak_frame - BALL_WINDOW_BEFORE * fps))
+        f1 = int(peak_frame + BALL_WINDOW_AFTER * fps)
+        step = max(1, int(fps / 15))
+        cap = cv2.VideoCapture(video_path)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+        ball_pts: List[Tuple[int, float, float]] = []
+        in_basket = 0
+        for fi in range(f0, f1 + 1):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if (fi - f0) % step != 0:
+                continue
+            dets = self._ball_model.detect(frame)
+            for d in dets:
+                if d.cls == BALL_IN_BASKET_CLASS:
+                    in_basket += 1
+                elif d.cls in BALL_CLASSES:
+                    cx = (d.box[0] + d.box[2]) / 2
+                    cy = (d.box[1] + d.box[3]) / 2
+                    ball_pts.append((fi, cx, cy))
+        cap.release()
+
+        if in_basket >= 1:
+            return 1.0, f"ball_in_basket×{in_basket}"
+        if len(ball_pts) >= 3:
+            ys = [p[2] for p in ball_pts]
+            k = max(1, len(ys) // 3)
+            early, late = float(np.mean(ys[:k])), float(np.mean(ys[-k:]))
+            near_net = 0
+            for fi, cx, cy in ball_pts:
+                net = roi_at(fi / fps)
+                if net is None:
+                    continue
+                x1, y1, x2, y2 = net
+                if x1 - 90 <= cx <= x2 + 90 and y1 - 110 <= cy <= y2 + 100:
+                    near_net += 1
+            if late > early + 5 and near_net >= 2:
+                return 0.9, f"ball_descend(n={len(ball_pts)},near={near_net})"
+            if near_net >= 2:
+                return 0.72, f"ball_near_net(n={len(ball_pts)},near={near_net})"
+            return 0.4, f"ball_far(n={len(ball_pts)},near={near_net})"
+        if len(ball_pts) >= 1:
+            return 0.5, f"ball_sparse(n={len(ball_pts)})"
+        return 0.1, "no_ball"
+
+    # ================= 固定机位路径 =================
+    def _detect_static(self, video_path: str, fps: float,
+                       progress_callback=None) -> List[ShotEvent]:
+        """v1 候选生成 + 球验证过滤。"""
+        # segments 可能由 pipeline 在构造后通过 .segments 注入 (含 until/net)
+        seg_tuples = [(s.get("until"), tuple(int(v) for v in s["net"]))
+                      for s in self.segments if s.get("net")]
+        if not seg_tuples:
+            seg_tuples = self.segments_input
+        ripple = NetRippleDetector(seg_tuples)
+        base_events: List[RippleShotEvent] = ripple.detect_video(
+            video_path, fps, progress_callback=progress_callback)
+
+        def roi_at(t: float):
+            seg = ripple._segment_for(t)
+            return seg["net"]
+
+        events: List[ShotEvent] = []
+        n_rejected = 0
+        for e in base_events:
+            ball_score, ball_ev = 0.5, "skip"
+            if self.ball_mode != "off":
+                ball_score, ball_ev = self._verify_ball(video_path, fps, e.frame_idx, roi_at)
+            keep = True
+            if self.ball_mode == "gate" and e.confidence < self.conf_floor:
+                # 能量反推: conf = 0.60 + e/40 (v1 公式), 高能量事件豁免球验证
+                energy_est = max(0.0, (e.confidence - 0.60) * 40.0)
+                if ball_score < 0.45 and energy_est < ENERGY_OVERRIDE:
+                    keep = False
+                    n_rejected += 1
+            if not keep:
+                logger.info("ball-gate reject @%.1fs conf=%.3f ev=%s",
+                            e.timestamp, e.confidence, ball_ev)
+                continue
+            conf = e.confidence
+            if ball_ev != "skip":
+                conf = max(0.3, min(0.99, conf + (ball_score - 0.5) * 0.10))
+            events.append(ShotEvent(
+                frame_idx=e.frame_idx, timestamp=e.timestamp, confidence=conf,
+                method="adaptive", detail={"ball": ball_ev, "base_conf": round(e.confidence, 3)},
+            ))
+        logger.info("static: %d base events -> %d after ball gate (%d rejected)",
+                    len(base_events), len(events), n_rejected)
+        return events
+
+    # ================= 动态机位: 篮筐跟踪 =================
+    def _track_hoop(self, video_path: str, fps: float, total_frames: int,
+                    progress_callback=None) -> List[Tuple[float, Tuple[int, int, int, int]]]:
+        """每 0.5s 检测一次篮筐 -> [(t, 筐框)] 全时长轨迹 (中值滤波+插值)。"""
+        self._ensure_models()
+        if self._hoop_model is None:
+            return []
+        cap = cv2.VideoCapture(video_path)
+        step = max(1, int(fps * 0.5))
+        raw: List[Tuple[float, Optional[tuple]]] = []
+        idx = 0
+        while idx < total_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            dets = self._hoop_model.detect(frame, classes=(1,))
+            raw.append((idx / fps, tuple(float(v) for v in dets[0].box) if dets else None))
+            idx += step
+            if progress_callback and idx % (step * 40) == 0:
+                progress_callback(idx, total_frames)
+        cap.release()
+
+        valid = [b for _, b in raw if b is not None]
+        if len(valid) < 5 or len(valid) < 0.2 * len(raw):
+            logger.info("hoop detection insufficient: %d/%d", len(valid), len(raw))
+            return []
+
+        ts = [t for t, _ in raw]
+        boxes = [np.array(b) if b is not None else None for _, b in raw]
+        filled: List[Optional[np.ndarray]] = []
+        for i in range(len(boxes)):
+            if boxes[i] is not None:
+                filled.append(boxes[i])
+                continue
+            prev_v = next((boxes[j] for j in range(i - 1, max(-1, i - 12), -1) if boxes[j] is not None), None)
+            next_v = next((boxes[j] for j in range(i + 1, min(len(boxes), i + 12)) if boxes[j] is not None), None)
+            if prev_v is not None and next_v is not None:
+                filled.append((prev_v + next_v) / 2)
+            elif prev_v is not None:
+                filled.append(prev_v)
+            elif next_v is not None:
+                filled.append(next_v)
+            else:
+                filled.append(None)
+        smoothed: List[Optional[np.ndarray]] = []
+        for i in range(len(filled)):
+            window = [filled[j] for j in range(max(0, i - 2), min(len(filled), i + 3)) if filled[j] is not None]
+            smoothed.append(np.median(np.array(window), axis=0) if window else None)
+        return [(ts[i], tuple(int(v) for v in smoothed[i]))
+                for i in range(len(ts)) if smoothed[i] is not None]
+
+    @staticmethod
+    def _net_from_hoop(hoop_box: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+        """筐框 -> 网 ROI (框下部为网, 向下再延一段接住穿网球)。"""
+        x1, y1, x2, y2 = hoop_box
+        w, h = x2 - x1, y2 - y1
+        return (int(x1 + w * 0.12), int(y1 + h * 0.30),
+                int(x2 - w * 0.12), int(y2 + h * 0.22))
+
+    def _hoop_track_roi(self, track, t: float) -> Optional[Tuple[int, int, int, int]]:
+        if not track:
+            return None
+        ts = [x[0] for x in track]
+        if t <= ts[0]:
+            box = track[0][1]
+        elif t >= ts[-1]:
+            box = track[-1][1]
+        else:
+            i = int(np.searchsorted(ts, t))
+            t0, b0 = track[i - 1]
+            t1, b1 = track[i]
+            a = (t - t0) / max(1e-6, t1 - t0)
+            box = tuple(int(b0[k] + (b1[k] - b0[k]) * a) for k in range(4))
+        return self._net_from_hoop(box)
+
+    # ================= 动态机位: 能量扫描 + 轨迹 =================
+    def _scan_energy_dynamic(self, video_path: str, fps: float, total_frames: int,
+                             track, progress_callback=None) -> np.ndarray:
+        """相位相关估计全局平移, 扣除相机自运动后在随动网 ROI 内做帧差。"""
+        energy = np.zeros(total_frames, dtype=np.float32)
+        cap = cv2.VideoCapture(video_path)
+        small_size = (480, 272)
+        prev_small = None
+        prev_full = None
+        idx = 0
+        while idx < total_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            net = self._hoop_track_roi(track, idx / fps)
+            full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(full, small_size).astype(np.float32)
+            if net is not None and prev_small is not None and prev_full is not None:
+                shift, _r = cv2.phaseCorrelate(prev_small, small)
+                dx = int(round(shift[0] * (full.shape[1] / small_size[0])))
+                dy = int(round(shift[1] * (full.shape[0] / small_size[1])))
+                x1, y1, x2, y2 = net
+                H, W = full.shape
+                cx1, cy1 = max(0, x1), max(0, y1)
+                cx2, cy2 = min(W, x2), min(H, y2)
+                px1, py1 = cx1 - dx, cy1 - dy
+                px2, py2 = px1 + (cx2 - cx1), py1 + (cy2 - cy1)
+                if 0 <= px1 and 0 <= py1 and px2 <= W and py2 <= H and cx2 > cx1 and cy2 > cy1:
+                    g = full[cy1:cy2, cx1:cx2]
+                    pg = prev_full[py1:py2, px1:px2]
+                    if g.shape == pg.shape and g.size > 0:
+                        energy[idx] = float(np.mean(np.abs(g.astype(np.int16) - pg.astype(np.int16))))
+            prev_small = small
+            prev_full = full
+            idx += 1
+            if progress_callback and idx % 1500 == 0:
+                progress_callback(idx, total_frames)
+        cap.release()
+        return energy[:idx]
+
+    def _travel_and_down_dynamic(self, video_path: str, fps: float, peak_frame: int,
+                                 track) -> Tuple[float, float, float]:
+        f0 = max(0, int(peak_frame - 1.0 * fps))
+        f1 = int(peak_frame + 0.6 * fps)
+        cap = cv2.VideoCapture(video_path)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+        frames = []
+        for fi in range(f0, f1 + 1):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            net = self._hoop_track_roi(track, fi / fps)
+            if net is None:
+                frames.append(None)
+                continue
+            x1, y1, x2, y2 = net
+            H, W = frame.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(W, x2), min(H, y2)
+            if x2 - x1 < 8 or y2 - y1 < 8:
+                frames.append(None)
+                continue
+            frames.append(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY))
+        cap.release()
+
+        rows: List[float] = []
+        areas: List[float] = []
+        prev = None
+        for g in frames:
+            if g is None:
+                prev = None
+                continue
+            if prev is not None and g.shape == prev.shape:
+                d = np.abs(g.astype(np.int16) - prev.astype(np.int16)).astype(np.uint8)
+                mask = (d > DIFF_THR).astype(np.uint8)
+                area = int(mask.sum())
+                if area >= 8:
+                    ys, _ = np.nonzero(mask)
+                    rows.append(float(ys.mean()))
+                    areas.append(area / float(mask.size))
+            prev = g
+        travel, down = NetRippleDetector._rows_to_feats(rows, fps)
+        med_area = float(np.median(areas)) if areas else 1.0
+        return travel, down, med_area
+
+    def _detect_dynamic(self, video_path: str, fps: float, total_frames: int,
+                        progress_callback=None) -> List[ShotEvent]:
+        self._cb(progress_callback, "篮筐定位", 0, 1)
+        track = self._track_hoop(video_path, fps, total_frames, progress_callback)
+        self._cb(progress_callback, "篮筐定位", 1, 1)
+        if not track:
+            logger.warning("动态机位篮筐跟踪失败: 请确保画面中篮筐可见")
+            return []
+
+        self._cb(progress_callback, "进球检测", 0, total_frames)
+        energy = self._scan_energy_dynamic(video_path, fps, total_frames, track, progress_callback)
+        self._cb(progress_callback, "进球检测", total_frames, total_frames)
+
+        if len(energy) == 0:
+            return []
+        med = float(np.median(energy))
+        mad = float(np.median(np.abs(energy - med))) + 1e-6
+        thr = max(med + self.peak_k * mad, 1.2)
+        above = energy > thr
+        peaks: List[Tuple[int, float]] = []
+        i, n = 0, len(energy)
+        while i < n:
+            if above[i]:
+                j = i
+                while j < n and above[j]:
+                    j += 1
+                best = i + int(np.argmax(energy[i:j]))
+                peaks.append((best, float(energy[best])))
+                i = j
+            else:
+                i += 1
+        merged: List[Tuple[int, float]] = []
+        for fi, e in peaks:
+            if merged and (fi - merged[-1][0]) / fps < MIN_GAP:
+                if e > merged[-1][1]:
+                    merged[-1] = (fi, e)
+            else:
+                merged.append((fi, e))
+        logger.info("dynamic: %d candidate peaks (thr=%.2f)", len(merged), thr)
+
+        def roi_at(t: float):
+            return self._hoop_track_roi(track, t)
+
+        events: List[ShotEvent] = []
+        for fi, e in merged:
+            t = fi / fps
+            net = roi_at(t)
+            if net is None:
+                continue
+            net_h = max(8, net[3] - net[1])
+            scale = max(0.4, min(2.5, net_h / REF_NET_H))
+            travel, down, med_area = self._travel_and_down_dynamic(video_path, fps, fi, track)
+            ratio = (down / travel) if travel > 0 else 0.0
+            if not (travel >= TRAVEL_MIN * scale and down >= DOWN_MIN * scale
+                    and (ratio >= RATIO_MIN or e >= ENERGY_OVERRIDE)):
+                continue
+            if med_area > 0.62 and e < ENERGY_OVERRIDE:
+                continue  # 大面积扰动 = 人体蹭网
+            ball_score, ball_ev = 0.5, "skip"
+            if self.ball_mode != "off":
+                ball_score, ball_ev = self._verify_ball(video_path, fps, fi, roi_at)
+                if self.ball_mode == "gate" and ball_score < 0.45 and e < ENERGY_OVERRIDE:
+                    logger.info("dynamic ball-gate reject @%.1fs ev=%s", t, ball_ev)
+                    continue
+            conf = 0.55 + min(0.25, e / 60.0) + min(0.1, ratio * 0.12)
+            conf += (ball_score - 0.5) * 0.15
+            conf = max(0.3, min(0.99, conf))
+            events.append(ShotEvent(
+                frame_idx=fi, timestamp=t, confidence=conf, method="adaptive",
+                detail={"energy": round(e, 2), "travel": round(travel, 1),
+                        "down": round(down, 1), "ratio": round(ratio, 2),
+                        "area": round(med_area, 2), "ball": ball_ev},
+            ))
+        logger.info("dynamic: %d events after verification", len(events))
+        return events
+
+    # ================= 主入口 =================
+    def detect_video(self, video_path: str, fps: float, sample_every: int = 1,
+                     progress_callback=None, max_frames: Optional[int] = None) -> List[ShotEvent]:
+        cap = cv2.VideoCapture(video_path)
+        real_fps = cap.get(cv2.CAP_PROP_FPS) or fps or 30.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap.release()
+        if max_frames:
+            total = min(total, int(max_frames))
+
+        self._cb(progress_callback, "相机分析", 0, 1)
+        self.camera_mode = self._classify_camera(video_path, real_fps, total)
+        self._cb(progress_callback, "相机分析", 1, 1)
+
+        if self.camera_mode == "static" or not _ONNX_AVAILABLE:
+            if self.camera_mode != "static":
+                logger.warning("dynamic camera but ONNX unavailable -> falling back to static path")
+            return self._detect_static(video_path, real_fps, progress_callback)
+        return self._detect_dynamic(video_path, real_fps, total, progress_callback)
+
+    @staticmethod
+    def _cb(callback, phase, current, total):
+        if callback:
+            try:
+                callback(phase, current, total)
+            except Exception:
+                pass

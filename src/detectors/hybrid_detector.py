@@ -1,278 +1,325 @@
-"""混合进球检测器 v2 — 球穿过篮筐轨迹检测"""
+"""进球检测 v15 — 双模型混合检测器
+
+使用两个模型：
+1. YOLO11s basketball (boris-gans/basketball-yolo11s-detect) - 检测球员、球、跳投姿势、号码
+2. basketball_shot.pt - 检测篮筐（rim）
+
+核心逻辑：
+- 当 player-jump-shot 出现时，启动候选
+- 跟踪球位置变化 1-2 秒
+- 如果球从下到上再到下穿过篮筐附近区域 → 进球
+- 配合网动确认
+
+20秒最小进球间隔
+"""
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict
+from collections import deque
 import cv2
 import numpy as np
-from ultralytics.models.yolo.model import YOLO
+from ultralytics import YOLO
 
 
 @dataclass
 class ShotEvent:
-    """进球事件"""
     frame_idx: int
     timestamp: float
     confidence: float
-    bbox: Optional[tuple] = None
 
 
 class HybridShotDetector:
-    """混合检测器 v2
+    """v15: 双模型 + 球轨迹跟踪"""
 
-    核心改进：不只检测"球靠近篮筐"，而是检测球从上往下**穿过**篮筐平面。
-
-    判断逻辑：
-    1. YOLO 检测篮筐 → 确定篮筐中心点 (hoop_center)
-    2. 颜色检测找球 → 追踪球的位置 (ball_y)
-    3. 球连续满足: 在篮筐上方 → 进入篮筐区域 → 到篮筐下方 → 进球！
-    """
-
-    BALL_COLOR_RANGES = [
-        (np.array([5, 60, 60]), np.array([20, 255, 255])),
-        (np.array([0, 50, 50]), np.array([10, 255, 255])),
-        (np.array([170, 50, 50]), np.array([180, 255, 255])),
-    ]
-
-    def __init__(
-        self,
-        model_path: str,
-        confidence_threshold: float = 0.5,
-        ball_min_radius: int = 3,
-        ball_max_radius: int = 20,
-    ):
-        self.model = YOLO(model_path)
-        self.confidence_threshold = confidence_threshold
-        self.ball_min_radius = ball_min_radius
-        self.ball_max_radius = ball_max_radius
-        self._last_hoop_bbox = None
-        self._locked_hoop_bbox = None
-        self._locked_hoop_area = 0.0
-
-    def detect_frame(
-        self, frame: np.ndarray, frame_idx: int
-    ) -> Tuple[Optional[Tuple], List[Tuple]]:
-        h, w = frame.shape[:2]
-        hoop_bbox = self._detect_hoop(frame)
-        balls = []
-
-        if hoop_bbox is not None:
-            current_area = self._bbox_area(hoop_bbox)
-            if self._locked_hoop_bbox is None or current_area >= self._locked_hoop_area:
-                self._locked_hoop_bbox = hoop_bbox
-                self._locked_hoop_area = current_area
-            self._last_hoop_bbox = self._locked_hoop_bbox
-            balls = self._detect_ball_near_hoop(frame, self._last_hoop_bbox, w, h)
-        elif self._last_hoop_bbox is not None:
-            balls = self._detect_ball_near_hoop(frame, self._last_hoop_bbox, w, h)
-
-        return self._last_hoop_bbox, balls
+    def __init__(self, primary_model_path: str, hoop_model_path: str, conf_threshold: float = 0.25):
+        self.primary_model = YOLO(primary_model_path)
+        self.hoop_model = YOLO(hoop_model_path)
+        try:
+            import torch
+            if torch.cuda.is_available():
+                self.primary_model.to('cuda:0')
+                self.hoop_model.to('cuda:0')
+        except Exception:
+            pass
+        self._persistent_hoop: Optional[Tuple[float, float, float, float]] = None
+        self._hoop_miss_frames: int = 0
+        self._max_hoop_miss: int = 300
+        self._prev_net_gray: Optional[np.ndarray] = None
+        self.conf_threshold = conf_threshold
 
     @staticmethod
-    def _bbox_area(bbox: Tuple) -> float:
+    def _bbox_area(bbox: Tuple[float, float, float, float]) -> float:
         x1, y1, x2, y2 = bbox
-        return max(0.0, float(x2 - x1)) * max(0.0, float(y2 - y1))
+        return max(0.0, x2 - x1) * max(0.0, y2 - y1)
 
     def _detect_hoop(self, frame: np.ndarray) -> Optional[Tuple]:
-        results = self.model(frame, verbose=False)
+        """使用 basketball_shot.pt 检测篮筐"""
+        results = self.hoop_model(frame, verbose=False, conf=0.05, device='cuda:0')
         best_hoop = None
-        best_area = 0
+        best_score = -1.0
         for r in results:
             if r.boxes is None:
                 continue
             for box in r.boxes:
                 cls_name = r.names[int(box.cls[0])].lower()
                 conf = float(box.conf[0])
-                if "hoop" in cls_name and conf >= self.confidence_threshold:
-                    x1,y1,x2,y2 = box.xyxy[0].tolist()
-                    area = (x2-x1)*(y2-y1)
-                    if area > best_area:
-                        best_area = area
-                        best_hoop = (x1,y1,x2,y2)
-        return best_hoop
+                x1, y1, x2, y2 = box.xyxy[0].tolist()
+                if "hoop" in cls_name or "rim" in cls_name:
+                    area = self._bbox_area((x1, y1, x2, y2))
+                    score = conf * (1 + area / 50000.0)
+                    if score > best_score:
+                        best_score = score
+                        best_hoop = (x1, y1, x2, y2)
 
-    def _detect_ball_near_hoop(
-        self, frame: np.ndarray, hoop_bbox: Tuple, w: int, h: int
-    ) -> List[Tuple]:
-        x1, y1, x2, y2 = map(int, hoop_bbox)
-        hoop_cx = (x1 + x2) // 2
-
-        # 扩大搜索区域，特别是篮筐上方（球出手到进球经过的区域）
-        search_margin = 200
-        sx1 = max(0, hoop_cx - search_margin)
-        sx2 = min(w, hoop_cx + search_margin)
-        sy1 = max(0, y1 - 150)   # 篮筐上方 150px（球出手轨迹）
-        sy2 = min(h, y2 + 60)    # 篮筐下方 60px
-
-        if sx2 <= sx1 or sy2 <= sy1:
-            return []
-
-        roi = frame[sy1:sy2, sx1:sx2]
-        if roi.size == 0:
-            return []
-
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        combined_mask: Optional[np.ndarray] = None
-        for lower, upper in self.BALL_COLOR_RANGES:
-            mask = cv2.inRange(hsv, lower, upper)
-            combined_mask = mask if combined_mask is None else cv2.bitwise_or(combined_mask, mask)
-
-        if combined_mask is None:
-            return []
-
-        kernel = np.ones((3, 3), np.uint8)
-        combined_mask = cv2.erode(combined_mask, kernel, iterations=1)
-        combined_mask = cv2.dilate(combined_mask, kernel, iterations=2)
-
-        contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        balls = []
-        for contour in contours:
-            area = cv2.contourArea(contour)
-            if area < 6:
-                continue
-            ((cx, cy), radius) = cv2.minEnclosingCircle(contour)
-            if self.ball_min_radius <= radius <= self.ball_max_radius:
-                circle_area = np.pi * radius * radius
-                circularity = area / circle_area if circle_area > 0 else 0
-                if circularity > 0.35:
-                    balls.append((cx + sx1, cy + sy1, radius))
-        return balls
-
-    def _ball_relative_to_hoop(self, ball: Tuple, hoop_bbox: Tuple) -> Optional[str]:
-        """判断球相对于篮筐的位置: 'above', 'inside', 'below', 或 None(太远)"""
-        bx, by, br = ball
-        hx1, hy1, hx2, hy2 = hoop_bbox
-        hoop_cx = (hx1 + hx2) / 2
-        hoop_w = hx2 - hx1
-        hoop_cy = (hy1 + hy2) / 2
-        hoop_h = hy2 - hy1
-
-        # 水平距离
-        dist_x = abs(bx - hoop_cx)
-        # 篮筐横向容忍度: 球必须在篮筐宽度 2 倍以内
-        if dist_x > hoop_w * 2.0:
-            return None
-
-        # 垂直判断: 球相对于篮筐中心的位置
-        if by < hoop_cy - hoop_h * 0.3:
-            return "above"   # 球明显在篮筐上方
-        elif by > hoop_cy + hoop_h * 0.4:
-            return "below"   # 球在篮筐下方
+        if best_hoop is not None:
+            self._persistent_hoop = best_hoop
+            self._hoop_miss_frames = 0
         else:
-            return "inside"  # 球在篮筐高度范围内
+            self._hoop_miss_frames += 1
+            if self._hoop_miss_frames > self._max_hoop_miss:
+                self._persistent_hoop = None
 
-    def detect_video(
-        self, video_path: str, fps: float,
-        sample_every: int = 3, max_frames: Optional[int] = None,
-        progress_callback=None,
-    ) -> List[ShotEvent]:
-        """检测进球: 球从上到下穿过篮筐平面"""
+        return best_hoop if best_hoop is not None else self._persistent_hoop
+
+    def _detect_primary(self, frame: np.ndarray) -> Tuple[List, List, List, List, List]:
+        """使用 YOLO11s basketball 模型检测:
+        Returns: (balls, players, jump_shots, layups, in_possession)
+        Each item: (x1,y1,x2,y2,conf) or (x1,y1,x2,y2,conf, cx,cy) for ball
+        """
+        results = self.primary_model(frame, verbose=False, conf=0.15, device='cuda:0')
+        balls = []
+        players = []
+        jump_shots = []
+        layups = []
+        in_possession = []
+
+        for r in results:
+            if r.boxes is None:
+                continue
+            for box in r.boxes:
+                cls_name = r.names[int(box.cls[0])]
+                conf = float(box.conf[0])
+                x1, y1, x2, y2 = box.xyxy[0].tolist()
+
+                if 'ball_vis' in cls_name.lower() or cls_name == 'ball':
+                    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+                    balls.append((cx, cy, conf, x1, y1, x2, y2))
+                elif cls_name == 'player':
+                    players.append((x1, y1, x2, y2, conf))
+                elif cls_name == 'player-jump-shot':
+                    jump_shots.append((x1, y1, x2, y2, conf))
+                elif cls_name == 'player-layup-dunk':
+                    layups.append((x1, y1, x2, y2, conf))
+                elif cls_name == 'player-in-possession':
+                    in_possession.append((x1, y1, x2, y2, conf))
+
+        return balls, players, jump_shots, layups, in_possession
+
+    def _net_motion(self, frame: np.ndarray, hoop: Tuple) -> float:
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = map(int, hoop)
+        hw, hh = x2 - x1, y2 - y1
+        cx = (x1 + x2) // 2
+        nx1, nx2 = max(0, cx - int(hw * 0.8)), min(w, cx + int(hw * 0.8))
+        ny1, ny2 = max(0, y2 - int(hh * 0.3)), min(h, y2 + int(hh * 3.0))
+        if nx2 <= nx1 or ny2 <= ny1:
+            return 0.0
+        region = frame[ny1:ny2, nx1:nx2]
+        gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+        if self._prev_net_gray is None or gray.shape != self._prev_net_gray.shape:
+            self._prev_net_gray = gray
+            return 0.0
+        diff = cv2.absdiff(gray, self._prev_net_gray)
+        energy = float(np.percentile(diff, 92)) / 255.0
+        self._prev_net_gray = gray
+        return energy
+
+    def detect_video(self, video_path: str, fps: float,
+                     sample_every: int = 1, max_frames: int = None,
+                     progress_callback=None) -> List[ShotEvent]:
         cap = cv2.VideoCapture(video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if max_frames:
-            total_frames = min(total_frames, max_frames)
+            total = min(total, max_frames)
 
-        events = []
+        events: List[ShotEvent] = []
+        energy_hist = deque(maxlen=300)
         frame_idx = 0
+        last_event_frame = -99999
+        min_gap_frames = int(20.0 * fps)
 
-        # 状态机: idle → above → inside → below(确认进球)
-        state = "idle"
-        through_frames: List[int] = []
-        min_sequence_frames = 2
+        # 当前候选状态
+        # 当 jump_shot 或 layup 出现时启动
+        candidate_active = False
+        candidate_start_frame = -99999
+        candidate_window_frames = int(2.0 * fps)  # 2 秒窗口
+        # 候选窗口内的球 y 位置历史
+        candidate_ball_y: deque = deque(maxlen=30)
+        candidate_max_y = 0  # 球上升到的最高点
+        candidate_min_y = 99999  # 球下降到的最低点
+        candidate_hoop_y_top = 0
+        candidate_hoop_y_bottom = 0
 
-        while frame_idx < total_frames:
+        self._persistent_hoop = None
+        self._hoop_miss_frames = 0
+        self._prev_net_gray = None
+
+        while frame_idx < total:
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if not ret:
                 break
 
-            hoop_bbox, balls = self.detect_frame(frame, frame_idx)
-            if hoop_bbox is None:
+            # Detect hoop
+            hoop = self._detect_hoop(frame)
+
+            if hoop is None:
+                self._prev_net_gray = None
+                energy_hist.append(0.0)
                 frame_idx += sample_every
+                if frame_idx % 1000 == 0 and progress_callback:
+                    progress_callback(frame_idx, total)
                 continue
 
-            # 找最接近篮筐的球
-            best_ball = None
-            best_dist = float("inf")
-            for ball in balls:
-                pos = self._ball_relative_to_hoop(ball, hoop_bbox)
-                if pos is not None:
-                    bx, by, _ = ball
-                    hx1, hy1, hx2, hy2 = hoop_bbox
-                    hoop_cx = (hx1 + hx2) / 2
-                    hoop_cy = (hy1 + hy2) / 2
-                    dist = np.sqrt((bx - hoop_cx)**2 + (by - hoop_cy)**2)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_ball = (ball, pos)
+            hx1, hy1, hx2, hy2 = hoop
+            hoop_cy = (hy1 + hy2) / 2
+            hoop_h = hy2 - hy1
 
-            if best_ball is None:
-                state = "idle"
-                through_frames = []
-                frame_idx += sample_every
-                continue
+            # Compute net motion
+            energy = self._net_motion(frame, hoop)
+            energy_hist.append(energy)
 
-            ball, pos = best_ball
+            # Detect primary (ball, players, etc.)
+            balls, players, jump_shots, layups, in_poss = self._detect_primary(frame)
 
-            if state == "idle":
-                if pos == "above":
-                    state = "above"
-                    through_frames = [frame_idx]
-                else:
-                    through_frames = []
+            # 启动候选：jump_shot 或 layup（高置信度）
+            # 过滤低置信度的 jump_shot（0.2-0.3 的几乎都是误报）
+            high_conf_shot = any(j[4] >= 0.35 for j in jump_shots) or any(l[4] >= 0.35 for l in layups)
+            if high_conf_shot and not candidate_active:
+                candidate_active = True
+                candidate_start_frame = frame_idx
+                candidate_ball_y.clear()
+                candidate_max_y = 0
+                candidate_min_y = 99999
+                candidate_hoop_y_top = hy1
+                candidate_hoop_y_bottom = hy2
+                # 记录跳投者位置，用于过滤相邻帧的同一次跳投
+                self._last_shot_frame = frame_idx
+            elif (jump_shots or layups) and not candidate_active and frame_idx - getattr(self, '_last_shot_frame', -99999) > int(2.0 * fps):
+                # 较低的跳投信号，但距离上次跳投超过 2 秒
+                candidate_active = True
+                candidate_start_frame = frame_idx
+                candidate_ball_y.clear()
+                candidate_max_y = 0
+                candidate_min_y = 99999
+                self._last_shot_frame = frame_idx
 
-            elif state == "above":
-                if pos == "above":
-                    through_frames.append(frame_idx)
-                elif pos == "inside" and len(through_frames) >= 1:
-                    state = "inside"
-                    through_frames.append(frame_idx)
-                else:
-                    state = "idle"
-                    through_frames = []
+            # 跟踪球位置
+            if candidate_active and balls:
+                # 选 y 最小的球（最高位置的）
+                highest_ball = min(balls, key=lambda b: b[1])
+                ball_y = highest_ball[1]
+                candidate_ball_y.append(ball_y)
+                candidate_max_y = max(candidate_max_y, ball_y)
+                candidate_min_y = min(candidate_min_y, ball_y)
 
-            elif state == "inside":
-                if pos == "below":
-                    through_frames.append(frame_idx)
-                    if len(through_frames) >= min_sequence_frames:
+            # 检查候选窗口
+            if candidate_active:
+                window_elapsed = frame_idx - candidate_start_frame
+                if window_elapsed >= candidate_window_frames:
+                    # 窗口结束，判断是否为进球
+                    # 信号：球在候选窗口内从低到高再到低（接近 hoop_y_bottom）
+                    # 或者球在窗口中从低到高，然后到达 hoop 附近然后下降
+                    is_made_shot = False
+                    confidence = 0.5
+
+                    if candidate_max_y > 0 and candidate_min_y < 99999:
+                        # 球轨迹范围
+                        trajectory_range = candidate_max_y - candidate_min_y
+                        # 球的最低点应远低于篮筐顶部（球落地/穿过网）
+                        # 球的最高点应接近或高于篮筐顶部
+                        if (candidate_min_y > hy2 + 10 and
+                            candidate_max_y < hy1 - 5 and
+                            trajectory_range > hoop_h * 1.0):
+                            # 球从下到上（不高于篮筐）然后又下来了？没意义
+                            is_made_shot = False
+                        elif (candidate_min_y > hy2 + 5 and
+                              candidate_max_y >= hy1 - hoop_h * 0.3 and
+                              trajectory_range > hoop_h * 0.5):
+                            # 球从篮筐下方上升到篮筐附近
+                            is_made_shot = True
+                            confidence = 0.75
+                        elif (trajectory_range > hoop_h * 0.5 and
+                              len(candidate_ball_y) >= 3):
+                            # 球有较大 y 变化，趋势是从高到低（穿网）
+                            ys = list(candidate_ball_y)
+                            # 检查后段球的 y 是否下降
+                            tail = ys[-3:] if len(ys) >= 3 else ys
+                            if all(tail[i] > tail[i+1] for i in range(len(tail)-1) if tail[i+1] < tail[i]):
+                                # 球在持续下降
+                                if min(tail) > hy2 - 5:
+                                    is_made_shot = True
+                                    confidence = 0.7
+                            # 或者球在 hoop y 范围内出现过
+                            ball_in_hoop_zone = any(hy1 - 10 <= y <= hy2 + 20 for y in ys)
+                            if ball_in_hoop_zone and min(ys) > hy2:
+                                is_made_shot = True
+                                confidence = 0.7
+
+                    # 网动确认
+                    if is_made_shot and len(energy_hist) >= 5:
+                        recent = list(energy_hist)[-min(len(energy_hist), 30):]
+                        if len(recent) >= 3:
+                            peak = max(recent)
+                            baseline_vals = list(energy_hist)[:max(0, len(energy_hist) - len(recent))]
+                            baseline_vals = baseline_vals[-60:] if len(baseline_vals) > 60 else baseline_vals
+                            if len(baseline_vals) >= 5:
+                                baseline = float(np.median(baseline_vals))
+                                mad = float(np.median(np.abs(np.array(baseline_vals) - baseline)))
+                                threshold = baseline + max(4.0 * mad, 0.04)
+                                if peak > threshold and peak > 0.03:
+                                    confidence = min(0.95, confidence + 0.1)
+                                else:
+                                    # 网动不够强，但 jump_shot 信号很强的话仍接受
+                                    if confidence < 0.7:
+                                        is_made_shot = False
+
+                    if is_made_shot and frame_idx - last_event_frame > min_gap_frames:
                         events.append(ShotEvent(
                             frame_idx=frame_idx,
                             timestamp=frame_idx / fps if fps > 0 else 0,
-                            confidence=min(0.9, 0.65 + len(through_frames) * 0.05),
+                            confidence=confidence,
                         ))
-                    state = "idle"
-                    through_frames = []
-                elif pos == "inside":
-                    through_frames.append(frame_idx)
-                else:
-                    state = "idle"
-                    through_frames = []
+                        last_event_frame = frame_idx
 
-            if frame_idx % 1500 == 0 and progress_callback:
-                progress_callback(frame_idx, total_frames)
+                    candidate_active = False
+                    candidate_ball_y.clear()
+
+            if frame_idx % 1000 == 0 and progress_callback:
+                progress_callback(frame_idx, total)
 
             frame_idx += sample_every
 
         cap.release()
-        events = self._merge_events(events, fps)
         return events
 
-    def _merge_events(self, events: List[ShotEvent], fps: float) -> List[ShotEvent]:
-        """合并同一进球的多次检测"""
-        if not events:
-            return events
-        events.sort(key=lambda e: e.frame_idx)
-        merged = []
-        current = [events[0]]
-        min_gap = int(5.0 * fps) if fps > 0 else 150
 
-        for e in events[1:]:
-            if e.frame_idx - current[-1].frame_idx <= min_gap:
-                current.append(e)
-            else:
-                best = max(current, key=lambda x: x.confidence)
-                merged.append(best)
-                current = [e]
-        if current:
-            best = max(current, key=lambda x: x.confidence)
-            merged.append(best)
-        return merged
+if __name__ == '__main__':
+    import time
+    detector = HybridShotDetector(
+        primary_model_path='D:/linux/basketball-shot-clipper/models_hf/best.pt',
+        hoop_model_path='D:/linux/basketball-shot-clipper/models/basketball_shot.pt',
+    )
+    cap = cv2.VideoCapture(r'D:\BOMBE篮球录像\20260613\clip_2-4min.mp4')
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+
+    start = time.time()
+    events = detector.detect_video(
+        r'D:\BOMBE篮球录像\20260613\clip_2-4min.mp4',
+        fps, sample_every=1,
+    )
+    elapsed = time.time() - start
+    print(f'2min clip: Found {len(events)} shots in {elapsed:.1f}s')
+    for e in events:
+        print(f'  t={e.timestamp:.1f}s, conf={e.confidence:.2f}')

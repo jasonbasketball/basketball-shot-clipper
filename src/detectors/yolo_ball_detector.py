@@ -61,7 +61,7 @@ class YoloBallDetector:
     def _infer(self, frame):
         return self.model(
             frame,
-            conf=0.01,
+            conf=0.25,
             verbose=False,
             device=self.device,
             half=self.half_enabled,
@@ -156,7 +156,7 @@ class YoloBallDetector:
                     ShotEvent(
                         frame_idx=frame_idx,
                         timestamp=frame_idx / fps if fps > 0 else 0,
-                        confidence=min(0.95, conf * 3.0),
+                        confidence=conf,
                     )
                 )
                 last_event_frame = frame_idx
@@ -356,7 +356,7 @@ class YoloBallDetector:
             conf_values = [item[4] for item in track.observations]
             max_conf = max(conf_values)
             avg_conf = float(sum(conf_values)) / len(conf_values)
-            if max_conf < 0.01 or avg_conf < 0.006:
+            if max_conf < 0.15 or avg_conf < 0.1:
                 continue
 
             continuity_bonus = min(len(track.observations), 8) * 0.02
@@ -453,7 +453,7 @@ class YoloBallDetector:
     def _merge(self, events: List[ShotEvent], fps: float) -> List[ShotEvent]:
         if not events:
             return events
-        events = [e for e in events if e.confidence >= 0.3]
+        events = [e for e in events if e.confidence >= 0.2]
         if not events:
             return events
         events.sort(key=lambda e: e.frame_idx)

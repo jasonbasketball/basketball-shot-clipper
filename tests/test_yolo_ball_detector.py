@@ -136,9 +136,9 @@ def test_pick_scoring_track_accepts_reasonable_confidence_track():
         last_x=50.0,
         last_y=55.0,
         observations=[
-            (10, 50.0, 44.0, "inside", 0.05),
-            (12, 50.0, 45.0, "inside", 0.06),
-            (16, 50.0, 55.0, "below", 0.07),
+            (10, 50.0, 44.0, "inside", 0.25),
+            (12, 50.0, 45.0, "inside", 0.30),
+            (16, 50.0, 55.0, "below", 0.28),
         ],
     )
 
@@ -153,4 +153,4 @@ def test_pick_scoring_track_accepts_reasonable_confidence_track():
     assert picked is not None
     chosen_track, chosen_conf = picked
     assert chosen_track.track_id == 1
-    assert chosen_conf >= 0.07
+    assert chosen_conf >= 0.25

@@ -7,13 +7,9 @@ from typing import Any, Optional, Protocol, Sequence
 
 import cv2
 
-from .detectors.dual_confirm_detector import DualConfirmDetector
-from .detectors.hybrid_detector import HybridShotDetector
-from .detectors.net_motion_detector import NetMotionDetector
-from .detectors.player_detector import PlayerTracker
-from .detectors.shot_detector import ShotDetector, ShotEvent
-from .detectors.strict_net_detector import StrictNetDetector
-from .detectors.yolo_ball_detector import YoloBallDetector
+# 重依赖 (ultralytics/torch/supervision/easyocr) 全部按需懒加载,
+# 使 net_ripple 流程只需 cv2 + numpy + pyyaml 即可运行。
+from .detectors.net_ripple_detector import NetRippleDetector
 from .domain.models import AnalysisRun, ClusterGroup, ShotClip
 from .extractors.clip_extractor import ClipExtractor
 from .services.clustering import cluster_clip_embeddings
@@ -35,28 +31,74 @@ class BasketballShotClipper:
         method = shot_config.get("method", "model")
         model_path = model_config.get("shot_detector", "models/basketball_shot.pt")
         threshold = model_config.get("confidence_threshold", 0.25)
+        sensitivity = shot_config.get("sensitivity", "balanced")
 
-        if method == "yolo_ball":
+        if method == "adaptive":
+            from .detectors.adaptive_detector import AdaptiveDetector
+            default = [
+                (seg.get("until"), tuple(seg["roi"]))
+                for seg in shot_config.get("default_segments", shot_config.get("segments", []))
+            ]
+            # ONNX 模型目录: 开发环境=仓库根, 打包环境=resources/python
+            models_dir = str(Path(__file__).resolve().parent.parent)
+            self.shot_detector = AdaptiveDetector(
+                segments=default, models_dir=models_dir, sensitivity=sensitivity)
+            self._shot_detector_default_segments = default
+            self._per_video_segments = {
+                k: [(seg.get("until"), tuple(seg["roi"])) for seg in v]
+                for k, v in shot_config.get("per_video", {}).items()
+            }
+        elif method == "net_ripple":
+            default = [
+                (seg.get("until"), tuple(seg["roi"]))
+                for seg in shot_config.get("default_segments", shot_config.get("segments", []))
+            ]
+            self.shot_detector = NetRippleDetector(default)
+            self._shot_detector_default_segments = default
+            # 按视频文件覆盖 segments: per_video 的 key 是视频文件名 (无扩展名)
+            self._per_video_segments = {
+                k: [(seg.get("until"), tuple(seg["roi"])) for seg in v]
+                for k, v in shot_config.get("per_video", {}).items()
+            }
+        elif method == "yolo_ball":
+            from .detectors.yolo_ball_detector import YoloBallDetector
             self.shot_detector = YoloBallDetector(model_path)
+        elif method == "strict_ball":
+            from .detectors.strict_ball_verified_detector import StrictBallVerifiedDetector
+            self.shot_detector = StrictBallVerifiedDetector(model_path, threshold)
+        elif method == "improved_ball":
+            from .detectors.improved_ball_detector import ImprovedBallDetector
+            self.shot_detector = ImprovedBallDetector(
+                hoop_model_path=model_path,
+                ball_model_path=model_config.get("shot_ball_detector", "models/yolo11s_basketball.pt"),
+                extra_ball_model_path=model_config.get("extra_ball_detector"),
+            )
         elif method == "strict":
+            from .detectors.strict_net_detector import StrictNetDetector
             self.shot_detector = StrictNetDetector(model_path, threshold)
         elif method == "net_motion":
+            from .detectors.net_motion_detector import NetMotionDetector
             self.shot_detector = NetMotionDetector(model_path, threshold)
         elif method == "dual":
+            from .detectors.dual_confirm_detector import DualConfirmDetector
             self.shot_detector = DualConfirmDetector(model_path, threshold)
         elif method == "hybrid":
+            from .detectors.hybrid_detector import HybridShotDetector
             self.shot_detector = HybridShotDetector(model_path, threshold)
         else:
+            from .detectors.shot_detector import ShotDetector
             self.shot_detector = ShotDetector(model_path, threshold, method=method)
 
         self.shot_method = method
-        default_sample_every = 2 if method == "yolo_ball" else 1
+        default_sample_every = 2 if method in ("yolo_ball",) else 1
         self.shot_sample_every = max(1, int(shot_config.get("sample_every", default_sample_every)))
         self.shot_max_frames = shot_config.get("max_frames")
-        self.player_tracker = PlayerTracker(
-            model_path=model_config.get("player_detector", "yolov8x.pt"),
-            confidence_threshold=player_config.get("min_detection_confidence", 0.5),
-        )
+        self.shot_min_confidence = float(shot_config.get("min_confidence", 0.55))
+        self.player_tracker = None  # 懒加载: 仅在需要球员追踪时才加载 YOLO 模型
+        self._player_tracker_config = {
+            "model_path": model_config.get("player_detector", "yolov8x.pt"),
+            "confidence_threshold": player_config.get("min_detection_confidence", 0.5),
+        }
         self.player_frame_step = max(1, int(player_config.get("frame_step", 5)))
         # OCR 初始化开销较大，当前流程暂未使用号码识别结果，先按需延迟加载。
         self.number_ocr = None
@@ -70,10 +112,22 @@ class BasketballShotClipper:
         )
         self.concat_service = ConcatService()
 
-    def process(self, video_path: str, output_dir: Optional[str] = None, progress_callback=None, skip_player_tracking: bool = False) -> dict:
+    def process(self, video_path: str, output_dir: Optional[str] = None, progress_callback=None,
+                skip_player_tracking: bool = False, sensitivity: Optional[str] = None) -> dict:
         video_file = Path(video_path)
         if not video_file.exists():
             raise FileNotFoundError(f"Video not found: {video_file}")
+
+        # 运行时灵敏度覆盖 (UI 传入)
+        if sensitivity and hasattr(self.shot_detector, "sensitivity"):
+            from .detectors.adaptive_detector import SENSITIVITY_PRESETS
+            if sensitivity in SENSITIVITY_PRESETS:
+                preset = SENSITIVITY_PRESETS[sensitivity]
+                self.shot_detector.sensitivity = sensitivity
+                self.shot_detector.ball_mode = preset["ball_mode"]
+                self.shot_detector.conf_floor = preset["conf_floor"]
+                self.shot_detector.peak_k = preset["peak_k"]
+                self.logger.info(f"  Sensitivity override: {sensitivity}")
 
         output_path = Path(output_dir) if output_dir else Path(self.config["output"]["base_dir"]) / video_file.stem
         output_path.mkdir(parents=True, exist_ok=True)
@@ -86,6 +140,39 @@ class BasketballShotClipper:
         duration = total_frames / fps if fps else 0.0
         self.logger.info(f"Video: {total_frames} frames, {fps:.1f} fps, {duration:.0f}s")
 
+        # 解析当前视频要用的 segments: 优先 per_video, 次之 default_segments,
+        # 都没有 -> 调自动识别 (尝试找到最近筐).
+        method = self.config.get("shot_detection", {}).get("method", "model")
+        per_video = getattr(self, "_per_video_segments", {})
+        override = per_video.get(video_file.stem)
+        default = getattr(self, "_shot_detector_default_segments", None)
+        use_segments = None
+
+        if override:
+            use_segments = override
+            self.logger.info(f"  Using per_video segments for '{video_file.stem}': {len(override)} segments")
+        elif default:
+            use_segments = default
+            self.logger.info(f"  Using default_segments: {len(default)} segments")
+        elif method in ("net_ripple", "adaptive"):
+            self._cb(progress_callback, "定位篮筐", 0, 1)
+            from .detectors.hoop_detector import detect_segments as _detect
+            detected = _detect(str(video_file))
+            if detected:
+                use_segments = detected
+                self.logger.info(f"  Auto-detected {len(detected)} segments: {[(u, r) for u, r in detected]}")
+            else:
+                self.logger.warning("  Auto-detect failed; no segments configured for this video")
+            self._cb(progress_callback, "定位篮筐", 1, 1)
+
+        if use_segments:
+            self.shot_detector.segments = [
+                {"until": u, "net": r, "ext": (r[0] - 14, r[1] - 10, r[2] + 14, r[3] + 38)}
+                for u, r in use_segments
+            ]
+        else:
+            self.shot_detector.segments = []
+
         self.logger.info("Phase 1/4: Detecting shots...")
         self._cb(progress_callback, "进球检测", 0, max(total_frames, 1))
         shot_events = self.shot_detector.detect_video(
@@ -95,6 +182,7 @@ class BasketballShotClipper:
             progress_callback=lambda current, total: self._cb(progress_callback, "进球检测", current, total),
             max_frames=self.shot_max_frames,
         )
+        shot_events = [e for e in shot_events if e.confidence >= self.shot_min_confidence]
         self._cb(progress_callback, "进球检测", max(total_frames, 1), max(total_frames, 1))
         self.logger.info(f"  Found {len(shot_events)} shots")
 
@@ -174,6 +262,9 @@ class BasketballShotClipper:
         }
 
     def _track_players(self, video_path: str, total_frames: int, progress_callback=None) -> dict[int, list[float]]:
+        if self.player_tracker is None:
+            from .detectors.player_detector import PlayerTracker
+            self.player_tracker = PlayerTracker(**self._player_tracker_config)
         capture = cv2.VideoCapture(video_path)
         frame_index = 0
         current_tracks: dict[int, list[float]] = {}
@@ -208,7 +299,11 @@ class BasketballShotClipper:
         total_shots = max(len(shot_events), 1)
 
         for shot_index, event in enumerate(shot_events, start=1):
-            player_id = self.player_tracker.get_player_at(event.frame_idx, (0.0, 0.0))
+            player_id = (
+                self.player_tracker.get_player_at(event.frame_idx, (0.0, 0.0))
+                if self.player_tracker is not None
+                else None
+            )
             default_cluster_id = f"person_{player_id:02d}" if player_id is not None else "unknown"
             shot_dir = output_dir / default_cluster_id
             clip_paths = self.clip_extractor.extract_clips(
@@ -222,6 +317,10 @@ class BasketballShotClipper:
             clip_id = f"clip-{shot_index}"
             clip_path = clip_paths[0]
             output_paths.append(clip_path)
+            # 缩略图: 进球时刻帧, 与片段同目录同名 .jpg
+            thumb_path = str(Path(clip_path).with_suffix(".jpg"))
+            thumb_path = self.clip_extractor.extract_thumbnail(
+                video_path, event.timestamp, thumb_path)
             clip_records.append(
                 {
                     "clip_id": clip_id,
@@ -231,7 +330,7 @@ class BasketballShotClipper:
                     "cluster_id": default_cluster_id,
                     "default_cluster_id": default_cluster_id,
                     "embedding": [float(player_id if player_id is not None else shot_index)],
-                    "thumbnail_path": None,
+                    "thumbnail_path": thumb_path,
                 }
             )
             self._cb(progress_callback, "片段提取", shot_index, total_shots)

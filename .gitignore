@@ -19,6 +19,21 @@ __pycache__/
 yolov8n.pt
 yolov8x.pt
 models/*.pt
+models_hf/
+models_onnx/
+
+# Probe / scratch / acceptance outputs
+_probe/
+output_v*/
+desktop_ui_acceptance_*/
+nearest_hoop_acceptance_*/
+win_gpu_acceptance_*/
+
+# Agent / tooling metadata
+.omo/
+.opencode/
+openspec/
+skills-lock.json
 
 # Large generated outputs
 basketball_shot_outputs_*/

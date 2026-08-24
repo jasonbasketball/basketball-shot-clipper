@@ -1,4 +1,4 @@
-import { BrowserWindow, app, dialog, ipcMain, shell } from 'electron'
+import { BrowserWindow, app, dialog, ipcMain, protocol, session, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -60,12 +60,68 @@ type AnalysisProgressPayload = {
   status: 'running' | 'completed' | 'failed'
 }
 
-const requiredModules = ['cv2', 'torch', 'ultralytics', 'supervision', 'easyocr', 'yaml']
+const requiredModules = ['cv2', 'numpy', 'yaml']
 let pythonBootstrapPromise: Promise<void> | null = null
 let pythonBootstrapDone = false
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object'
+
+// 本地媒体协议: bsclip://file/<绝对路径> -> 供渲染进程播放片段/显示缩略图
+// 必须在 app ready 之前声明特权
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'bsclip',
+    privileges: {
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      bypassCSP: true,
+    },
+  },
+])
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+}
+
+const registerMediaProtocol = () => {
+  protocol.handle('bsclip', (request) => {
+    try {
+      const url = new URL(request.url)
+      // host 固定为 file, pathname 为路径 (Windows 盘符会被编码)
+      let filePath = decodeURIComponent(url.pathname)
+      if (filePath.startsWith('/')) {
+        filePath = filePath.slice(1)
+      }
+      // Windows: /C:/... -> C:/...
+      if (/^[a-zA-Z]%3A/.test(filePath)) {
+        filePath = filePath.replace('%3A', ':')
+      }
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return new Response('Not Found', { status: 404 })
+      }
+      const ext = path.extname(filePath).toLowerCase()
+      const mime = MIME_BY_EXT[ext] ?? 'application/octet-stream'
+      const body = fs.readFileSync(filePath)
+      return new Response(new Uint8Array(body), {
+        headers: { 'Content-Type': mime },
+      })
+    } catch (error) {
+      return new Response('Bad Request', { status: 400 })
+    }
+  })
+}
+
+export const toMediaUrl = (filePath: string): string => {
+  if (!filePath) return ''
+  return `bsclip://file/${filePath.replace(/\\/g, '/')}`
+}
 
 const createLineParser = (callback?: (line: string) => void) => {
   let buffer = ''
@@ -101,7 +157,10 @@ const createLineParser = (callback?: (line: string) => void) => {
 const clampPercent = (value: number): number => Math.max(0, Math.min(100, value))
 
 const phaseRanges: Record<string, { start: number; end: number }> = {
-  进球检测: { start: 2, end: 55 },
+  相机分析: { start: 0, end: 2 },
+  篮筐定位: { start: 2, end: 5 },
+  定位篮筐: { start: 2, end: 5 },
+  进球检测: { start: 5, end: 55 },
   球员追踪: { start: 55, end: 82 },
   片段提取: { start: 82, end: 96 },
   拼接输出: { start: 96, end: 99 },
@@ -439,29 +498,35 @@ const createWindow = () => {
 }
 
 app.whenReady().then(() => {
+  registerMediaProtocol()
   ipcMain.handle('healthcheck', async () => runPythonCommand(['healthcheck']))
-  ipcMain.handle('start-analysis', async (event, videoPath: string, outputDir: string) => {
-    event.sender.send('analysis-progress', {
-      phase: '准备启动',
-      current: 0,
-      total: 1,
-      progress: 1,
-      status: 'running',
-    } satisfies AnalysisProgressPayload)
+  ipcMain.handle(
+    'start-analysis',
+    async (event, videoPath: string, outputDir: string, options?: { sensitivity?: string }) => {
+      event.sender.send('analysis-progress', {
+        phase: '准备启动',
+        current: 0,
+        total: 1,
+        progress: 1,
+        status: 'running',
+      } satisfies AnalysisProgressPayload)
 
-    try {
-      const summary = await runPythonCommand(
-        ['start-analysis', '--video-path', videoPath, '--output-dir', outputDir, '--skip-player-tracking'],
-        {
-          onStdoutLine: (line) => {
-            const progressPayload = parseProgressLine(line)
-            if (!progressPayload) {
-              return
-            }
-            event.sender.send('analysis-progress', progressPayload)
+      const sensitivity = options && typeof options.sensitivity === 'string' ? options.sensitivity : ''
+      const extraArgs = sensitivity ? ['--sensitivity', sensitivity] : []
+
+      try {
+        const summary = await runPythonCommand(
+          ['start-analysis', '--video-path', videoPath, '--output-dir', outputDir, '--skip-player-tracking', ...extraArgs],
+          {
+            onStdoutLine: (line) => {
+              const progressPayload = parseProgressLine(line)
+              if (!progressPayload) {
+                return
+              }
+              event.sender.send('analysis-progress', progressPayload)
+            },
           },
-        },
-      )
+        )
 
       event.sender.send('analysis-progress', {
         phase: '完成',
@@ -506,6 +571,15 @@ app.whenReady().then(() => {
     ]),
   )
   ipcMain.handle('list-runs', async () => runPythonCommand(['list-runs']))
+  ipcMain.handle('prepare-video', async (_event, videoPath: string) => {
+    return runPythonCommand(['prepare-video', '--video-path', videoPath])
+  })
+  ipcMain.handle('save-pending-roi', async (_event, videoPath: string, roi: string) => {
+    return runPythonCommand(['save-pending-roi', '--video-path', videoPath, '--roi', roi])
+  })
+  ipcMain.handle('clear-video-roi', async (_event, videoPath: string) => {
+    return runPythonCommand(['clear-video-roi', '--video-path', videoPath])
+  })
   ipcMain.handle('choose-directory', async () => {
     const response = await dialog.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],

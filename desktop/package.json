@@ -1,7 +1,9 @@
 {
   "name": "basketball-shot-clipper-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.0.0",
+  "description": "Basketball Shot Clipper — 篮球进球自动检测与剪辑 (v2.0 自适应: 固定+动态机位, 球验证降误报)",
+  "author": "Basketball Shot Clipper Team",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -25,7 +27,7 @@
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
-    "electron": "^31.0.2",
+    "electron": "^34.5.8",
     "electron-builder": "^24.13.3",
     "jsdom": "^24.1.1",
     "typescript": "^5.5.4",
@@ -54,16 +56,8 @@
         "to": "python-embed"
       },
       {
-        "from": "../models",
-        "to": "python/models"
-      },
-      {
-        "from": "../yolov8n.pt",
-        "to": "python/yolov8n.pt"
-      },
-      {
-        "from": "../yolov8x.pt",
-        "to": "python/yolov8x.pt"
+        "from": "../models_onnx",
+        "to": "python/models_onnx"
       },
       {
         "from": "../src",
@@ -74,7 +68,7 @@
         "to": "python/config.yaml"
       },
       {
-        "from": "../requirements.txt",
+        "from": "packaging/requirements-embed.txt",
         "to": "python-embed/requirements.txt"
       }
     ],

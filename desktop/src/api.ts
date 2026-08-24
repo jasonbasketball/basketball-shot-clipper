@@ -16,8 +16,25 @@ export const appApi = {
   healthcheck: async () => {
     return requireBridge().healthcheck()
   },
-  startAnalysis: async (videoPath: string, outputDir: string) => {
-    return requireBridge().startAnalysis(videoPath, outputDir)
+  startAnalysis: async (videoPath: string, outputDir: string, sensitivity?: string) => {
+    return requireBridge().startAnalysis(videoPath, outputDir, sensitivity ? { sensitivity } : {})
+  },
+  prepareVideo: async (videoPath: string) => {
+    const bridge = getBridge()
+    return bridge ? bridge.prepareVideo(videoPath) : { needs_calibration: false }
+  },
+  savePendingRoi: async (videoPath: string, roi: string) => {
+    return requireBridge().savePendingRoi(videoPath, roi)
+  },
+  clearVideoRoi: async (videoPath: string) => {
+    return requireBridge().clearVideoRoi(videoPath)
+  },
+  mediaUrl: (filePath: string): string => {
+    const bridge = getBridge()
+    if (bridge && typeof bridge.mediaUrl === 'function') {
+      return bridge.mediaUrl(filePath)
+    }
+    return ''
   },
   onAnalysisProgress: (callback: (payload: AnalysisProgress) => void) => {
     const bridge = getBridge()

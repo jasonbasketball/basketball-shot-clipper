@@ -1,13 +1,45 @@
 # 模型配置
 models:
   shot_detector: "models/basketball_shot.pt"
+  shot_ball_detector: "models/yolo11s_basketball.pt"
+  extra_ball_detector: "models_hf/446f6e6e79/v1-yolo11m_finetuned.pt"
   player_detector: "yolov8n.pt"
   confidence_threshold: 0.25
 
 # 进球检测
 shot_detection:
-  method: "yolo_ball"
-  sample_every: 2
+  # v2.0 默认方法: adaptive (自适应)
+  #   - 固定机位: 沿用 net_ripple 已调优的网动+下穿轨迹判别, 叠加 ONNX 球模型
+  #     二次验证 (无球扰动/人手蹭网 -> 剔除), 显著减少误报
+  #   - 动态机位 (手持/移动镜头): 自动检测相机运动, 篮筐跟踪 + 全局运动补偿,
+  #     网 ROI 随筐移动, 动态视频也能正常剪辑
+  #   - ONNX 模型缺失时自动退化为纯 net_ripple 行为, 不影响可用性
+  method: "adaptive"
+  # 灵敏度: strict (更严格, 误报最少) / balanced (默认) / sensitive (宁多勿漏)
+  sensitivity: "balanced"
+  min_confidence: 0.60
+  # 网 ROI 标定 (供固定机位使用; 动态机位自动跟踪, 无需标定):
+  # default_segments 按时间升序, 每段一个紧框住近筐篮网的 ROI [x1,y1,x2,y2]
+  default_segments:
+    - until: 450.0
+      roi: [752, 150, 796, 184]
+    - until: null
+      roi: [662, 156, 688, 184]
+  per_video:
+    # 示例: D:\篮球视频.mp4 (机位1, 中央彩色篮板)
+    "篮球视频":
+      - until: null
+        roi: [516, 236, 536, 270]
+  # method 可选:
+  #   adaptive     — v2 自适应 (推荐: 固定+动态机位, 球验证降误报)
+  #   net_ripple   — v1 固定机位网动 + 下穿轨迹判别 (需标定网 ROI)
+  #   improved_ball — 多模型融合 (旧)
+  #   strict_ball — 网动 + YOLO 球双重确认
+  #   yolo_ball   — YOLO 球的穿筐轨迹追踪
+  #   strict      — 纯网动峰值 (极高精度，可能漏检)
+  #   net_motion  — 纯网动 (平衡)
+  #   dual        — 网动 + 颜色球检测
+  #   hybrid      — 颜色球穿筐轨迹
 
 # 球员追踪
 player_tracking:

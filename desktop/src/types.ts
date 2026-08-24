@@ -1,3 +1,5 @@
+export type Sensitivity = 'strict' | 'balanced' | 'sensitive'
+
 export type ClusterSummary = {
   clusterId: string
   displayName: string
@@ -44,11 +46,22 @@ export type ExportClusterResult = {
   exportedPaths: string[]
 }
 
+export type PrepareVideoResult = {
+  needs_calibration?: boolean
+  preview_image?: string | null
+  auto_suggestion?: number[] | null
+  warning?: string | null
+}
+
 declare global {
   interface Window {
     basketballApp: {
       healthcheck: () => Promise<{ ok: boolean }>
-      startAnalysis: (videoPath: string, outputDir: string) => Promise<AnalysisSummary>
+      startAnalysis: (videoPath: string, outputDir: string, options?: { sensitivity?: string }) => Promise<AnalysisSummary>
+      prepareVideo: (videoPath: string) => Promise<PrepareVideoResult>
+      savePendingRoi: (videoPath: string, roi: string) => Promise<{ ok: boolean }>
+      clearVideoRoi: (videoPath: string) => Promise<{ ok: boolean }>
+      mediaUrl: (filePath: string) => string
       onAnalysisProgress: (callback: (payload: AnalysisProgress) => void) => () => void
       renameCluster: (runId: string, clusterId: string, displayName: string) => Promise<RenameClusterResult>
       exportCluster: (runId: string, clusterId: string, destinationDir: string) => Promise<ExportClusterResult>

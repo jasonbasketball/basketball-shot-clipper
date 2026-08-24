@@ -3,7 +3,15 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 
 contextBridge.exposeInMainWorld('basketballApp', {
   healthcheck: async () => ipcRenderer.invoke('healthcheck'),
-  startAnalysis: async (videoPath: string, outputDir: string) => ipcRenderer.invoke('start-analysis', videoPath, outputDir),
+  startAnalysis: async (videoPath: string, outputDir: string, options?: { sensitivity?: string }) =>
+    ipcRenderer.invoke('start-analysis', videoPath, outputDir, options ?? {}),
+  prepareVideo: async (videoPath: string) => ipcRenderer.invoke('prepare-video', videoPath),
+  savePendingRoi: async (videoPath: string, roi: string) => ipcRenderer.invoke('save-pending-roi', videoPath, roi),
+  clearVideoRoi: async (videoPath: string) => ipcRenderer.invoke('clear-video-roi', videoPath),
+  mediaUrl: (filePath: string) => {
+    if (!filePath) return ''
+    return `bsclip://file/${filePath.replace(/\\/g, '/')}`
+  },
   onAnalysisProgress: (callback: (payload: {
     phase: string
     current: number

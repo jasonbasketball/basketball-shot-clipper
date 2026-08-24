@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import List, Optional
 import cv2
 import numpy as np
-from ultralytics import YOLO
 
 
 @dataclass
@@ -43,6 +42,7 @@ class ShotDetector:
         self.ball_color_upper = ball_color_upper
 
         if method == "model":
+            from ultralytics import YOLO
             self.model = YOLO(model_path)
         else:
             self.model = None

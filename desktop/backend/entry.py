@@ -20,15 +20,11 @@ def main() -> None:
         sys.path.insert(0, str(python_root))
 
     try:
-        import torch
-        cuda_ok = bool(torch.cuda.is_available())
-        cuda_name = torch.cuda.get_device_name(0) if cuda_ok else "n/a"
-        sys.stdout.write(
-            f"[bootstrap] torch={torch.__version__} cuda={cuda_ok} device={cuda_name}\n"
-        )
+        import onnxruntime
+        sys.stdout.write(f"[bootstrap] onnxruntime={onnxruntime.__version__}\n")
         sys.stdout.flush()
     except Exception as e:  # pragma: no cover
-        sys.stdout.write(f"[bootstrap] torch probe failed: {e}\n")
+        sys.stdout.write(f"[bootstrap] onnxruntime probe failed: {e}\n")
         sys.stdout.flush()
 
     from src.app_api import main as app_api_main

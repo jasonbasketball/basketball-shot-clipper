@@ -95,6 +95,34 @@ class ClipExtractor:
         )
         return output_path if success else None
 
+    def extract_thumbnail(
+        self,
+        video_path: str,
+        timestamp: float,
+        output_path: str,
+        width: int = 320,
+    ) -> Optional[str]:
+        """在进球时刻抽一帧作为缩略图 (jpg)。失败返回 None, 不阻断主流程。"""
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        t = max(0.0, timestamp)
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{t:.3f}",
+            "-i", str(video_path),
+            "-frames:v", "1",
+            "-vf", f"scale={width}:-2",
+            "-q:v", "4",
+            "-loglevel", "error",
+            str(output_path),
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+            if result.returncode != 0:
+                return None
+            return output_path if Path(output_path).exists() else None
+        except Exception:
+            return None
+
     def _extract_one(
         self,
         video_path: str,
@@ -102,7 +130,10 @@ class ClipExtractor:
         duration: float,
         output_path: str,
     ) -> bool:
-        """内部：执行单个 FFmpeg 截取"""
+        """内部：执行单个 FFmpeg 截取
+
+        使用 -ss 在 -i 之前 (输入 seek): 重编码模式下同样帧精确, 且避免重头解码。
+        """
         # 确保输出目录存在
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -115,20 +146,22 @@ class ClipExtractor:
 
         cmd = [
             "ffmpeg", "-y",
-            "-ss", str(start_time),
-            "-i", str(video_path),
+            "-ss", str(start_time),     # 输入 seek: 跳到最近关键帧再精确解码, 比重头解码快 ~20x
+            "-i", str(video_path),      # 重编码模式下输入 seek 同样是帧精确
             "-t", str(duration),
             "-c:v", vcodec,
             "-preset", "fast",
             "-crf", "23",
             "-r", str(self.output_fps),
-            "-an",  # 暂不包含音频
+            "-c:a", "aac",                # 保留音频
+            "-b:a", "128k",
+            "-avoid_negative_ts", "make_zero",
             "-loglevel", "error",
             str(output_path),
         ]
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
             if result.returncode != 0:
                 print(f"  FFmpeg error: {result.stderr[:200]}")
                 return False
