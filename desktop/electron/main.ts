@@ -294,7 +294,12 @@ const resolvePythonCommand = async (): Promise<PythonRuntime> => {
   const bundledFfmpeg = getBundledFfmpegPath()
   const packagedRoot = bundledPython ? path.dirname(bundledPython) : path.join(process.resourcesPath, 'python-embed', 'win-py')
   const backendEntry = path.join(process.resourcesPath, 'backend', 'entry.py')
-  const packagedConfigPath = path.join(packagedRoot, 'config.yaml')
+  // 配置单一来源: resources/python/config.yaml (构建时由仓库 config.yaml 同步);
+  // 兜底用 python-embed/win-py/config.yaml
+  let packagedConfigPath = path.join(process.resourcesPath, 'python', 'config.yaml')
+  if (!fs.existsSync(packagedConfigPath)) {
+    packagedConfigPath = path.join(packagedRoot, 'config.yaml')
+  }
   const packagedRequirementsPath = path.join(packagedRoot, 'requirements.txt')
   const cwd = fs.existsSync(packagedRoot) ? packagedRoot : process.resourcesPath
   const availablePython = await findAvailablePython(getPackagedPythonCandidates(), cwd)
