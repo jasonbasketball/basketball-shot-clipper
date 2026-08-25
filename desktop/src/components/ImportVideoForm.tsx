@@ -15,9 +15,9 @@ type ImportVideoFormProps = {
 }
 
 const SENSITIVITY_OPTIONS: { value: Sensitivity; label: string; hint: string }[] = [
-  { value: 'strict', label: '严格', hint: '误报最少，可能漏掉个别进球' },
-  { value: 'balanced', label: '均衡（推荐）', hint: '准确率与召回率平衡' },
-  { value: 'sensitive', label: '灵敏', hint: '宁多勿漏，可能有少量误报' },
+  { value: 'strict', label: '严格', hint: '必须看到球才保留，误报最少，可能漏个别进球' },
+  { value: 'balanced', label: '均衡（推荐）', hint: '优先不漏球：只剔除“完全看不到球且网动很弱”的候选' },
+  { value: 'sensitive', label: '灵敏', hint: '一个都不剔，全部保留，误报靠手动删' },
 ]
 
 export function ImportVideoForm({

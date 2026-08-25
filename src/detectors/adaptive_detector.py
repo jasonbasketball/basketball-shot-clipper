@@ -60,13 +60,14 @@ MIN_GAP = 2.0
 BALL_WINDOW_BEFORE = 1.3
 BALL_WINDOW_AFTER = 0.5
 
-# 灵敏度预设
-#   ball_mode: "gate"=无球即剔除, "score"=仅调整置信度, "off"=关闭
-#   conf_floor: gate 模式下, 置信度低于此值的候选必须有球才保留
+# 灵敏度预设 — 默认优先召回 (低分辨率下球常小到检测不到, no_ball ≠ 非进球)
+#   ball_mode: "gate"=按规则剔除, "score"=仅调整置信度, "off"=关闭
+#   gate_ball_floor: 球证据得分低于此值才可能被剔除 (0.15 = 仅"完全无球")
+#   gate_energy_keep: 能量达到此值的事件一律保留 (强网动 = 扣篮/挂框/打板, 球可能看不到)
 SENSITIVITY_PRESETS = {
-    "strict":    {"ball_mode": "gate", "conf_floor": 0.999, "peak_k": 7.0},
-    "balanced":  {"ball_mode": "gate", "conf_floor": 0.985, "peak_k": 6.0},
-    "sensitive": {"ball_mode": "score", "conf_floor": 0.0, "peak_k": 5.0},
+    "strict":    {"ball_mode": "gate", "gate_ball_floor": 0.45, "gate_energy_keep": ENERGY_OVERRIDE, "peak_k": 7.0},
+    "balanced":  {"ball_mode": "gate", "gate_ball_floor": 0.15, "gate_energy_keep": 13.0, "peak_k": 6.0},
+    "sensitive": {"ball_mode": "score", "gate_ball_floor": 0.0, "gate_energy_keep": 0.0, "peak_k": 5.0},
 }
 
 MOTION_STATIC_P50 = 1.2     # 相邻抽样帧平移中位数 < 1.2px -> 固定机位
@@ -86,7 +87,8 @@ class AdaptiveDetector:
         self.models_dir = models_dir
         preset = SENSITIVITY_PRESETS.get(sensitivity, SENSITIVITY_PRESETS["balanced"])
         self.ball_mode = preset["ball_mode"]
-        self.conf_floor = preset["conf_floor"]
+        self.gate_ball_floor = preset["gate_ball_floor"]
+        self.gate_energy_keep = preset["gate_energy_keep"]
         self.peak_k = preset["peak_k"]
         self.sensitivity = sensitivity
         self.camera_mode = "static"
@@ -105,7 +107,8 @@ class AdaptiveDetector:
         except Exception as e:
             logger.warning("hoop ONNX load failed: %s", e)
         try:
-            self._ball_model = load_ball_detector(self.models_dir, conf=0.30)
+            # 球模型用低阈值: 544p 画面里球很小, 宁可多检不能漏检 (漏球=漏进球)
+            self._ball_model = load_ball_detector(self.models_dir, conf=0.22)
         except Exception as e:
             logger.warning("ball ONNX load failed: %s", e)
         self._models_loaded = True
@@ -225,10 +228,13 @@ class AdaptiveDetector:
             if self.ball_mode != "off":
                 ball_score, ball_ev = self._verify_ball(video_path, fps, e.frame_idx, roi_at)
             keep = True
-            if self.ball_mode == "gate" and e.confidence < self.conf_floor:
-                # 能量反推: conf = 0.60 + e/40 (v1 公式), 高能量事件豁免球验证
-                energy_est = max(0.0, (e.confidence - 0.60) * 40.0)
-                if ball_score < 0.45 and energy_est < ENERGY_OVERRIDE:
+            if self.ball_mode == "gate":
+                # 优先召回: 高能量事件(扣篮/挂框/打板)一律保留 —— 这类进球球常看不到;
+                # 只有"能量弱 + 窗口内完全无球"才剔除 (ball_far/sparse 都算看到了球)
+                energy = float((e.detail or {}).get("energy", 0.0))
+                if energy >= self.gate_energy_keep:
+                    keep = True
+                elif ball_score < self.gate_ball_floor:
                     keep = False
                     n_rejected += 1
             if not keep:
@@ -238,9 +244,11 @@ class AdaptiveDetector:
             conf = e.confidence
             if ball_ev != "skip":
                 conf = max(0.3, min(0.99, conf + (ball_score - 0.5) * 0.10))
+            merged_detail = dict(e.detail or {})
+            merged_detail.update({"ball": ball_ev, "base_conf": round(e.confidence, 3)})
             events.append(ShotEvent(
                 frame_idx=e.frame_idx, timestamp=e.timestamp, confidence=conf,
-                method="adaptive", detail={"ball": ball_ev, "base_conf": round(e.confidence, 3)},
+                method="adaptive", detail=merged_detail,
             ))
         logger.info("static: %d base events -> %d after ball gate (%d rejected)",
                     len(base_events), len(events), n_rejected)
@@ -467,7 +475,9 @@ class AdaptiveDetector:
             ball_score, ball_ev = 0.5, "skip"
             if self.ball_mode != "off":
                 ball_score, ball_ev = self._verify_ball(video_path, fps, fi, roi_at)
-                if self.ball_mode == "gate" and ball_score < 0.45 and e < ENERGY_OVERRIDE:
+                # 优先召回: 高能量保留; 仅"能量弱 + 完全无球"才剔除
+                if self.ball_mode == "gate" and e < self.gate_energy_keep \
+                        and ball_score < self.gate_ball_floor:
                     logger.info("dynamic ball-gate reject @%.1fs ev=%s", t, ball_ev)
                     continue
             conf = 0.55 + min(0.25, e / 60.0) + min(0.1, ratio * 0.12)

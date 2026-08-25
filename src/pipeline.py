@@ -125,7 +125,8 @@ class BasketballShotClipper:
                 preset = SENSITIVITY_PRESETS[sensitivity]
                 self.shot_detector.sensitivity = sensitivity
                 self.shot_detector.ball_mode = preset["ball_mode"]
-                self.shot_detector.conf_floor = preset["conf_floor"]
+                self.shot_detector.gate_ball_floor = preset["gate_ball_floor"]
+                self.shot_detector.gate_energy_keep = preset["gate_energy_keep"]
                 self.shot_detector.peak_k = preset["peak_k"]
                 self.logger.info(f"  Sensitivity override: {sensitivity}")
 

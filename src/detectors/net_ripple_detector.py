@@ -32,6 +32,7 @@ class ShotEvent:
     timestamp: float
     confidence: float
     method: str
+    detail: Optional[dict] = None
 
 
 DIFF_THR = 25          # 帧差二值化阈值
@@ -406,6 +407,10 @@ class NetRippleDetector:
             if travel >= TRAVEL_MIN and down >= DOWN_MIN and (ratio >= RATIO_MIN or e >= ENERGY_OVERRIDE):
                 # base 0.60: 过了轨迹判别的都是真碰筐事件, 保证不低于 config 的 min_confidence 默认 0.60
                 conf = min(0.99, 0.60 + e / 40.0)
-                events.append(ShotEvent(frame_idx=fi, timestamp=t, confidence=conf, method="net_ripple"))
+                events.append(ShotEvent(frame_idx=fi, timestamp=t, confidence=conf, method="net_ripple",
+                                        detail={"energy": round(float(e), 2),
+                                                "travel": round(travel, 1),
+                                                "down": round(down, 1),
+                                                "ratio": round(ratio, 2)}))
         cap.release()
         return events
