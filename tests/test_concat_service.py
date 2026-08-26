@@ -79,6 +79,7 @@ def test_concat_service_builds_ffmpeg_concat_list(tmp_path: Path, monkeypatch):
     concat_list = tmp_path / "joined.concat.txt"
     assert concat_list.exists()
     contents = concat_list.read_text(encoding="utf-8")
-    assert f"file '{clip_a}'" in contents
-    assert f"file '{clip_b}'" in contents
+    # ffmpeg concat 列表统一用正斜杠路径 (服务内部规范化)
+    assert f"file '{clip_a.as_posix()}'" in contents
+    assert f"file '{clip_b.as_posix()}'" in contents
     assert command_capture["command"][0:4] == ["ffmpeg", "-y", "-f", "concat"]

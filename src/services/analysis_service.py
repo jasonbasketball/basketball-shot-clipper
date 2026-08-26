@@ -101,10 +101,29 @@ class AnalysisService:
                     }
             return {"needs_calibration": False, "source": "per_video", "video_stem": stem}
 
-        # 2. 未标定: 生成预览图 (data URL), 让用户拖框
+        # 2. 未标定: adaptive 方法先做相机运动预检 —— 动态机位自动跟踪篮筐, 免标定
         if not Path(video_path).is_file():
             raise AnalysisServiceError("video_not_found", f"Video file not found: {video_path}")
 
+        method = shot_cfg.get("method", "")
+        if method == "adaptive":
+            try:
+                from ..detectors.adaptive_detector import classify_camera_motion
+                mode, p50, frac = classify_camera_motion(video_path, max_checks=160)
+                if mode == "dynamic":
+                    logger.info(
+                        "prepare_video: %s 为动态机位 (p50=%.2fpx, frac=%.2f) -> 免标定",
+                        stem, p50, frac)
+                    return {
+                        "needs_calibration": False,
+                        "source": "dynamic_camera",
+                        "camera_mode": "dynamic",
+                        "video_stem": stem,
+                    }
+            except Exception as e:
+                logger.warning("camera motion pre-check failed (%s) -> 走标定流程", e)
+
+        # 3. 固定机位未标定: 生成预览图 (data URL), 让用户拖框
         preview = self._extract_preview_frame(video_path)
         return {
             "needs_calibration": True,
@@ -233,6 +252,8 @@ class AnalysisService:
                     "thumbnailPath": clip.get("thumbnail_path"),
                     "timestampSeconds": clip["timestamp_seconds"],
                     "shotIndex": clip["shot_index"],
+                    "confidence": clip.get("confidence"),
+                    "ballEvidence": clip.get("ball_evidence"),
                 }
                 for clip in analysis_run.get("clips", [])
             ],

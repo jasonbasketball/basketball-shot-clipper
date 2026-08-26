@@ -13,6 +13,8 @@ export type ClipSummary = {
   thumbnailPath?: string | null
   timestampSeconds: number
   shotIndex: number
+  confidence?: number | null
+  ballEvidence?: string | null
 }
 
 export type AnalysisSummary = {

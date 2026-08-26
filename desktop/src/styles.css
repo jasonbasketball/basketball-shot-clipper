@@ -350,6 +350,32 @@ select.text-input {
   border-bottom: 14px solid transparent;
   filter: drop-shadow(0 2px 6px rgba(0,0,0,.6));
 }
+.clip-conf {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #081018;
+  background: var(--court);
+  border-radius: 999px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.5);
+}
+.clip-evidence {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-faint);
+  background: var(--surface-3);
+}
+.clip-evidence.ev-ball_descend, .clip-evidence.ev-in_basket { color: #4ade80; border-color: rgba(74,222,128,.4); }
+.clip-evidence.ev-ball_near, .clip-evidence.ev-ball_sparse { color: var(--court); border-color: rgba(249,115,22,.4); }
+.clip-evidence.ev-no_ball { color: var(--text-faint); }
 .clip-meta { padding: 10px 12px; }
 .clip-name { margin: 0; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .clip-sub { margin: 3px 0 0; font-size: 11px; color: var(--text-faint); display: flex; justify-content: space-between; }

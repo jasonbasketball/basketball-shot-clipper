@@ -1,7 +1,17 @@
 """球衣号码识别器测试"""
+from pathlib import Path
+
 import pytest
 import numpy as np
 from src.detectors.number_ocr import NumberOCR
+
+# easyocr 首次初始化需联网下载模型; 离线环境跳过 (球衣识别在配置中默认关闭,
+# 不在 v2.0 主链路上)
+_EASYOCR_MODEL_DIR = Path.home() / ".EasyOCR" / "model"
+pytestmark = pytest.mark.skipif(
+    not _EASYOCR_MODEL_DIR.exists() or not any(_EASYOCR_MODEL_DIR.glob("*.pth")),
+    reason="easyocr 模型未下载 (初始化需联网), 离线跳过",
+)
 
 
 class TestNumberOCR:

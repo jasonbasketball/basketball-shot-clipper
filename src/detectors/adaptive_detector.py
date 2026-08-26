@@ -71,7 +71,49 @@ SENSITIVITY_PRESETS = {
 }
 
 MOTION_STATIC_P50 = 1.2     # 相邻抽样帧平移中位数 < 1.2px -> 固定机位
-MOTION_DYNAMIC_FRAC = 0.18  # >3px 帧对占比超过 18% -> 动态机位
+MOTION_DYNAMIC_FRAC = 0.10  # >3px 帧对占比超过 10% -> 动态机位
+                            # 实测: 三个已知固定视频 frac=0.000; 真实手持视频 0.17
+
+
+def classify_camera_motion(video_path: str, sample_fps: float = 4.0,
+                           max_checks: int = 400,
+                           progress_callback=None) -> Tuple[str, float, float]:
+    """快速判断相机是否运动 (相位相关, 抽样帧对)。
+
+    返回 (mode, p50_px, frac_big): mode ∈ {"static", "dynamic"}。
+    供检测器与标定预检共用: 动态机位无需标定网 ROI (检测器自动跟踪篮筐)。
+    """
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    step = max(1, int(fps / max(0.5, sample_fps)))
+    shifts: List[float] = []
+    prev_small = None
+    idx = 0
+    n_checked = 0
+    while idx < total and n_checked < max_checks:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok:
+            break
+        small = cv2.cvtColor(cv2.resize(frame, (480, 272)), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if prev_small is not None:
+            shift, _resp = cv2.phaseCorrelate(prev_small, small)
+            mag = float(np.hypot(shift[0] * 2.0, shift[1] * 2.0))
+            shifts.append(mag)
+            n_checked += 1
+            if progress_callback and n_checked % 50 == 0:
+                progress_callback(n_checked, max_checks)
+        prev_small = small
+        idx += step
+    cap.release()
+    if not shifts:
+        return "static", 0.0, 0.0
+    arr = np.array(shifts)
+    p50 = float(np.median(arr))
+    frac_big = float((arr > 3.0).mean())
+    mode = "static" if (p50 < MOTION_STATIC_P50 and frac_big < MOTION_DYNAMIC_FRAC) else "dynamic"
+    return mode, p50, frac_big
 
 
 class AdaptiveDetector:
@@ -103,7 +145,8 @@ class AdaptiveDetector:
         if self._models_loaded or not _ONNX_AVAILABLE:
             return
         try:
-            self._hoop_model = load_hoop_detector(self.models_dir, conf=0.28)
+            # 筐模型用低阈值: 跟踪靠中值滤波+插值去噪, 宁可多检保证轨迹连续
+            self._hoop_model = load_hoop_detector(self.models_dir, conf=0.15)
         except Exception as e:
             logger.warning("hoop ONNX load failed: %s", e)
         try:
@@ -119,35 +162,8 @@ class AdaptiveDetector:
     # ================= 相机运动分类 =================
     def _classify_camera(self, video_path: str, fps: float, total_frames: int,
                          progress_callback=None) -> str:
-        cap = cv2.VideoCapture(video_path)
-        step = max(1, int(fps / 4))  # 4fps 抽样
-        shifts: List[float] = []
-        prev_small = None
-        idx = 0
-        n_checked = 0
-        max_checks = 400
-        while idx < total_frames and n_checked < max_checks:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = cap.read()
-            if not ok:
-                break
-            small = cv2.cvtColor(cv2.resize(frame, (480, 272)), cv2.COLOR_BGR2GRAY).astype(np.float32)
-            if prev_small is not None:
-                shift, _resp = cv2.phaseCorrelate(prev_small, small)
-                mag = float(np.hypot(shift[0] * 2.0, shift[1] * 2.0))
-                shifts.append(mag)
-                n_checked += 1
-            prev_small = small
-            idx += step
-            if progress_callback and n_checked % 50 == 0:
-                progress_callback(n_checked, max_checks)
-        cap.release()
-        if not shifts:
-            return "static"
-        arr = np.array(shifts)
-        p50 = float(np.median(arr))
-        frac_big = float((arr > 3.0).mean())
-        mode = "static" if (p50 < MOTION_STATIC_P50 and frac_big < MOTION_DYNAMIC_FRAC) else "dynamic"
+        mode, p50, frac_big = classify_camera_motion(
+            video_path, progress_callback=progress_callback)
         logger.info("camera motion: p50=%.2fpx frac>3px=%.2f -> %s", p50, frac_big, mode)
         return mode
 
@@ -227,17 +243,13 @@ class AdaptiveDetector:
             ball_score, ball_ev = 0.5, "skip"
             if self.ball_mode != "off":
                 ball_score, ball_ev = self._verify_ball(video_path, fps, e.frame_idx, roi_at)
-            keep = True
-            if self.ball_mode == "gate":
-                # 优先召回: 高能量事件(扣篮/挂框/打板)一律保留 —— 这类进球球常看不到;
-                # 只有"能量弱 + 窗口内完全无球"才剔除 (ball_far/sparse 都算看到了球)
-                energy = float((e.detail or {}).get("energy", 0.0))
-                if energy >= self.gate_energy_keep:
-                    keep = True
-                elif ball_score < self.gate_ball_floor:
-                    keep = False
-                    n_rejected += 1
+            # 优先召回: 高能量事件(扣篮/挂框/打板)一律保留 —— 这类进球球常看不到;
+            # 只有"能量弱 + 窗口内完全无球"才剔除 (ball_far/sparse 都算看到了球)
+            energy = float((e.detail or {}).get("energy", 0.0))
+            keep = self._gate_keep(self.ball_mode, ball_score, energy,
+                                   self.gate_ball_floor, self.gate_energy_keep)
             if not keep:
+                n_rejected += 1
                 logger.info("ball-gate reject @%.1fs conf=%.3f ev=%s",
                             e.timestamp, e.confidence, ball_ev)
                 continue
@@ -266,6 +278,7 @@ class AdaptiveDetector:
         raw: List[Tuple[float, Optional[tuple]]] = []
         idx = 0
         while idx < total_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ok, frame = cap.read()
             if not ok:
                 break
@@ -312,6 +325,22 @@ class AdaptiveDetector:
         w, h = x2 - x1, y2 - y1
         return (int(x1 + w * 0.12), int(y1 + h * 0.30),
                 int(x2 - w * 0.12), int(y2 + h * 0.22))
+
+    @staticmethod
+    def _gate_keep(ball_mode: str, ball_score: float, energy: float,
+                   ball_floor: float, energy_keep: float) -> bool:
+        """球验证门控决策 (静态/动态路径共用)。优先召回原则:
+
+        - 非 "gate" 模式 (score/off): 一律保留 (只调置信度或不过滤)。
+        - 能量 >= energy_keep: 保留 (扣篮/挂框/打板这类强网动, 球常常看不到)。
+        - 球证据得分 >= ball_floor: 保留 (只要瞥见球就算数, 哪怕在画面边缘)。
+        - 其余 (能量弱 + 完全无球): 剔除。
+        """
+        if ball_mode != "gate":
+            return True
+        if energy >= energy_keep:
+            return True
+        return ball_score >= ball_floor
 
     def _hoop_track_roi(self, track, t: float) -> Optional[Tuple[int, int, int, int]]:
         if not track:
@@ -475,11 +504,11 @@ class AdaptiveDetector:
             ball_score, ball_ev = 0.5, "skip"
             if self.ball_mode != "off":
                 ball_score, ball_ev = self._verify_ball(video_path, fps, fi, roi_at)
-                # 优先召回: 高能量保留; 仅"能量弱 + 完全无球"才剔除
-                if self.ball_mode == "gate" and e < self.gate_energy_keep \
-                        and ball_score < self.gate_ball_floor:
-                    logger.info("dynamic ball-gate reject @%.1fs ev=%s", t, ball_ev)
-                    continue
+            # 优先召回: 高能量保留; 仅"能量弱 + 完全无球"才剔除 (与静态路径同一门控)
+            if not self._gate_keep(self.ball_mode, ball_score, e,
+                                   self.gate_ball_floor, self.gate_energy_keep):
+                logger.info("dynamic ball-gate reject @%.1fs ev=%s", t, ball_ev)
+                continue
             conf = 0.55 + min(0.25, e / 60.0) + min(0.1, ratio * 0.12)
             conf += (ball_score - 0.5) * 0.15
             conf = max(0.3, min(0.99, conf))

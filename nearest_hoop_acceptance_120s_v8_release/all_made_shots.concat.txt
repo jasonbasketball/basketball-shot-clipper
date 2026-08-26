@@ -1,1 +1,0 @@
-file '/root/basketball-shot-clipper/nearest_hoop_acceptance_120s_v8_release/unknown/shot_001_unknown_t14.4s.mp4'

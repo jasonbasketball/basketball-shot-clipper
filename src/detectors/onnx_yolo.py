@@ -165,7 +165,8 @@ def load_hoop_detector(models_dir: str, conf: float = 0.3) -> Optional[OnnxYolo]
     if not p:
         return None
     try:
-        return OnnxYolo(p, HOOP_CLASS_NAMES, imgsz=480, conf=conf)
+        # 640 输入: 实测对远景小筐检出率 0/40 -> 16/40 (720x324 手持视频)
+        return OnnxYolo(p, HOOP_CLASS_NAMES, imgsz=640, conf=conf)
     except Exception:
         return None
 

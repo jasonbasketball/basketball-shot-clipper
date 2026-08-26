@@ -1,6 +1,0 @@
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t22.7s.mp4'
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t32.4s.mp4'
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t42.1s.mp4'
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t50.8s.mp4'
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t64.8s.mp4'
-file '/root/basketball-shot-clipper/desktop_ui_acceptance_20260524_181954/basketball_acceptance_120s/unknown/shot_001_unknown_t96.6s.mp4'

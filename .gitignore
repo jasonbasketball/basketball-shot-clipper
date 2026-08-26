@@ -54,3 +54,5 @@ Thumbs.db
 # Logs
 *.log
 desktop/packaging/python-embed/python-embed.zip
+
+models/basketball_shot.onnx

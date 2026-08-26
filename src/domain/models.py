@@ -10,6 +10,8 @@ class ShotClip:
     clip_path: str
     thumbnail_path: str | None = None
     cluster_id: str = "unknown"
+    confidence: float | None = None
+    ball_evidence: str | None = None
 
 
 @dataclass

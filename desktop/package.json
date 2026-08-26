@@ -76,6 +76,7 @@
       "buildResources": "buildResources"
     },
     "win": {
+      "icon": "buildResources/icon.ico",
       "target": [
         {
           "target": "nsis",

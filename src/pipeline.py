@@ -322,6 +322,8 @@ class BasketballShotClipper:
             thumb_path = str(Path(clip_path).with_suffix(".jpg"))
             thumb_path = self.clip_extractor.extract_thumbnail(
                 video_path, event.timestamp, thumb_path)
+            detail = getattr(event, "detail", None) or {}
+            ball_evidence = detail.get("ball") if isinstance(detail, dict) else None
             clip_records.append(
                 {
                     "clip_id": clip_id,
@@ -332,6 +334,8 @@ class BasketballShotClipper:
                     "default_cluster_id": default_cluster_id,
                     "embedding": [float(player_id if player_id is not None else shot_index)],
                     "thumbnail_path": thumb_path,
+                    "confidence": float(getattr(event, "confidence", 0.0) or 0.0),
+                    "ball_evidence": ball_evidence,
                 }
             )
             self._cb(progress_callback, "片段提取", shot_index, total_shots)
@@ -354,6 +358,8 @@ class BasketballShotClipper:
                     clip_path=clip_path,
                     thumbnail_path=clip["thumbnail_path"],
                     cluster_id=cluster_id,
+                    confidence=clip.get("confidence"),
+                    ball_evidence=clip.get("ball_evidence"),
                 )
             )
 
