@@ -1,8 +1,8 @@
 {
   "name": "basketball-shot-clipper-desktop",
   "private": true,
-  "version": "2.0.0",
-  "description": "Basketball Shot Clipper — 篮球进球自动检测与剪辑 (v2.0 自适应: 固定+动态机位, 球验证降误报)",
+  "version": "2.1.0",
+  "description": "Basketball Shot Clipper — 篮球进球自动检测与剪辑 (v2.1 自适应: 固定+动态机位, 球验证降误报, 免标定动态剪辑)",
   "author": "Basketball Shot Clipper Team",
   "type": "module",
   "scripts": {

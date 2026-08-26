@@ -219,7 +219,7 @@ export function App() {
   return (
     <main className="app-shell">
       <section className="hero-panel">
-        <p className="eyebrow">桌面视频分析 · v2.0 自适应</p>
+        <p className="eyebrow">桌面视频分析 · v2.1 自适应</p>
         <h1>篮球进球片段剪辑器</h1>
         <p className="hero-copy">导入篮球视频即可自动检测进球并剪出精彩片段，支持固定机位与手持动态机位。</p>
         <div className="hero-stats">
