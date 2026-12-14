@@ -15,7 +15,9 @@ const formatTime = (seconds: number): string => {
 
 const BALL_LABELS: Record<string, string> = {
   ball_descend: '球下落',
+  ball_in_basket: '球入筐',
   in_basket: '球入筐',
+  ball_near_net: '球近筐',
   ball_near: '球近筐',
   ball_sparse: '瞥见球',
   ball_far: '球较远',
@@ -23,6 +25,9 @@ const BALL_LABELS: Record<string, string> = {
   no_model: '免验证',
   skip: '免验证',
 }
+
+/** 证据字符串带参数, 例如 "ball_descend(n=4,near=3)" / "ball_in_basket×2" */
+const evidenceKey = (raw: string): string => raw.split(/[（(×]/)[0].trim()
 
 export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
   const fileName = clip.clipPath.split(/[\\/]/).pop() || clip.clipPath
@@ -32,7 +37,8 @@ export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
     typeof clip.confidence === 'number' && Number.isFinite(clip.confidence)
       ? Math.round(clip.confidence * 100)
       : null
-  const ballLabel = clip.ballEvidence ? BALL_LABELS[clip.ballEvidence] : null
+  const ballKey = clip.ballEvidence ? evidenceKey(clip.ballEvidence) : ''
+  const ballLabel = ballKey ? (BALL_LABELS[ballKey] ?? null) : null
 
   return (
     <li>
@@ -69,7 +75,7 @@ export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
             <span>#{clip.shotIndex}</span>
           </div>
           {ballLabel && (
-            <span className={`clip-evidence ev-${clip.ballEvidence}`}>{ballLabel}</span>
+            <span className={`clip-evidence ev-${ballKey}`}>{ballLabel}</span>
           )}
         </div>
       </div>

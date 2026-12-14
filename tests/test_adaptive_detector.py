@@ -102,26 +102,63 @@ def test_hoop_track_roi_empty_track():
     assert _det()._hoop_track_roi([], 5.0) is None
 
 
-def test_hoop_track_roi_before_first_uses_first():
-    track = [(10.0, (100, 100, 140, 130)), (20.0, (300, 100, 340, 130))]
-    roi = _det()._hoop_track_roi(track, 0.0)
-    expected = AdaptiveDetector._net_from_hoop((100, 100, 140, 130))
-    assert roi == expected
+def test_hoop_track_roi_before_first_is_none():
+    """轨迹范围外不猜位置 (不把篮筐位置外推到没有检测的时段)"""
+    track = [(10.0, (100, 100, 140, 130)), (10.5, (300, 100, 340, 130))]
+    assert _det()._hoop_track_roi(track, 0.0) is None
 
 
-def test_hoop_track_roi_after_last_uses_last():
-    track = [(10.0, (100, 100, 140, 130)), (20.0, (300, 100, 340, 130))]
-    roi = _det()._hoop_track_roi(track, 999.0)
-    expected = AdaptiveDetector._net_from_hoop((300, 100, 340, 130))
-    assert roi == expected
+def test_hoop_track_roi_after_last_is_none():
+    track = [(10.0, (100, 100, 140, 130)), (10.5, (300, 100, 340, 130))]
+    assert _det()._hoop_track_roi(track, 999.0) is None
 
 
 def test_hoop_track_roi_interpolates_midpoint():
-    track = [(10.0, (100, 100, 140, 130)), (20.0, (300, 100, 340, 130))]
-    roi = _det()._hoop_track_roi(track, 15.0)
+    track = [(10.0, (100, 100, 140, 130)), (10.5, (300, 100, 340, 130))]
+    roi = _det()._hoop_track_roi(track, 10.25)
     mid_box = AdaptiveDetector._net_from_hoop((200, 100, 240, 130))
     for a, b in zip(roi, mid_box):
         assert abs(a - b) <= 1
+
+
+def test_hoop_track_roi_large_gap_returns_none():
+    """相邻轨迹点间隔过大 (长时间没检测到篮筐) -> 该时段无可靠 ROI"""
+    track = [(10.0, (100, 100, 140, 130)), (20.0, (300, 100, 340, 130))]
+    assert _det()._hoop_track_roi(track, 15.0) is None
+
+
+def test_transform_box_translation():
+    M = np.array([[1.0, 0.0, 20.0], [0.0, 1.0, -5.0]], dtype=np.float32)
+    out = AdaptiveDetector._transform_box([100, 100, 120, 130], M)
+    assert [round(v, 2) for v in out] == [120.0, 95.0, 140.0, 125.0]
+
+
+def test_transform_box_scale():
+    M = np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float32)
+    out = AdaptiveDetector._transform_box([10, 10, 20, 30], M)
+    assert [round(v, 2) for v in out] == [20.0, 20.0, 40.0, 60.0]
+
+
+def test_merge_nearby_events_keeps_higher_conf():
+    from src.detectors.adaptive_detector import ShotEvent as Event
+    evs = [
+        Event(frame_idx=30, timestamp=1.0, confidence=0.70, method="adaptive"),
+        Event(frame_idx=60, timestamp=2.5, confidence=0.90, method="adaptive"),  # 合并
+        Event(frame_idx=300, timestamp=10.0, confidence=0.60, method="adaptive"),  # 独立
+    ]
+    out = AdaptiveDetector._merge_nearby_events(evs, 4.0)
+    assert [round(e.timestamp, 1) for e in out] == [2.5, 10.0]
+    assert out[0].confidence == 0.9
+
+
+def test_merge_nearby_events_uses_gap_boundary():
+    from src.detectors.adaptive_detector import ShotEvent as Event
+    evs = [
+        Event(frame_idx=0, timestamp=10.0, confidence=0.8, method="adaptive"),
+        Event(frame_idx=0, timestamp=14.1, confidence=0.7, method="adaptive"),
+    ]
+    out = AdaptiveDetector._merge_nearby_events(evs, 4.0)
+    assert len(out) == 2
 
 
 # ================= 相机运动分类 (合成视频) =================

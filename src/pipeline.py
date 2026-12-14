@@ -348,6 +348,10 @@ class BasketballShotClipper:
             clip_id = str(clip["clip_id"])
             default_cluster_id = str(clip["default_cluster_id"])
             cluster_id = assignments.get(clip_id, default_cluster_id)
+            # 没有球员身份信息 (未启用/未识别) 的片段不参与"猜人"分组,
+            # 否则每个进球都会被当成一个不存在的球员 (Person 01/02/...)
+            if default_cluster_id == "unknown":
+                cluster_id = "unknown"
             clip_path = str(clip["clip_path"])
             cluster_to_clip_ids.setdefault(cluster_id, []).append(clip_id)
             clip_models.append(
@@ -366,13 +370,23 @@ class BasketballShotClipper:
         cluster_models = [
             ClusterGroup(
                 cluster_id=cluster_id,
-                display_name=cluster_id.replace("_", " ").title(),
+                display_name=self._cluster_display_name(cluster_id),
                 clip_ids=clip_ids,
             )
             for cluster_id, clip_ids in sorted(cluster_to_clip_ids.items())
         ]
 
         return output_paths, clip_models, cluster_models
+
+    @staticmethod
+    def _cluster_display_name(cluster_id: str) -> str:
+        """分组显示名: 未分组 / 球员 NN (中文界面)。"""
+        if cluster_id == "unknown":
+            return "未分组"
+        if cluster_id.startswith("person_"):
+            suffix = cluster_id.split("_", 1)[1]
+            return f"球员 {suffix}"
+        return cluster_id.replace("_", " ").title()
 
     @staticmethod
     def _cb(callback, phase, current, total):

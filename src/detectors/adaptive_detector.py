@@ -59,6 +59,16 @@ RATIO_MIN = 0.5
 MIN_GAP = 2.0
 BALL_WINDOW_BEFORE = 1.3
 BALL_WINDOW_AFTER = 0.5
+# 篮筐跟踪: 检测命中后用 ORB 全局运动传播的最长时间; 超过则视为"丢失",
+# 该时段不做网动检测 (避免用错 ROI 产生误报)。
+HOOP_PREDICT_MAX_SEC = 2.0
+# 动态机位球证据兜底: 轨迹判别在小 ROI 上噪声大, 球在筐边/下落是更强的进球信号。
+# 能量 >= 该值的峰才做球验证; 球证据 >= BALL_OVERRIDE_SCORE 可越过轨迹判别。
+BALL_OVERRIDE_MIN_ENERGY = 10.0
+BALL_OVERRIDE_SCORE = 0.72          # ball_near_net / ball_descend 及以上
+# 同一个进球的网晃动/球在筐边会连续产生多个能量峰与球证据峰:
+# 时间间隔 <= 该值的事件合并为一个 (保留置信度更高的那个)。
+DYNAMIC_EVENT_MERGE_SEC = 4.0
 
 # 灵敏度预设 — 默认优先召回 (低分辨率下球常小到检测不到, no_ball ≠ 非进球)
 #   ball_mode: "gate"=按规则剔除, "score"=仅调整置信度, "off"=关闭
@@ -269,54 +279,84 @@ class AdaptiveDetector:
     # ================= 动态机位: 篮筐跟踪 =================
     def _track_hoop(self, video_path: str, fps: float, total_frames: int,
                     progress_callback=None) -> List[Tuple[float, Tuple[int, int, int, int]]]:
-        """每 0.5s 检测一次篮筐 -> [(t, 筐框)] 全时长轨迹 (中值滤波+插值)。"""
+        """每 0.5s 检测一次篮筐 -> [(t, 筐框)]。
+
+        检测命中直接采用; 命中后的短时间空档 (<= HOOP_PREDICT_MAX_SEC) 用 ORB
+        全局运动 (相似变换) 传播位置; 长时间没有检测则不猜位置 (该时段不参与
+        检测, 避免用错 ROI 产生误报)。
+        """
         self._ensure_models()
         if self._hoop_model is None:
             return []
         cap = cv2.VideoCapture(video_path)
         step = max(1, int(fps * 0.5))
-        raw: List[Tuple[float, Optional[tuple]]] = []
+        orb = cv2.ORB_create(1200)
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        raw: List[Tuple[float, Optional[tuple], Optional[np.ndarray]]] = []
+        prev_kp = prev_desc = None
+        det_count = 0
         idx = 0
         while idx < total_frames:
             cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ok, frame = cap.read()
             if not ok:
                 break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             dets = self._hoop_model.detect(frame, classes=(1,))
-            raw.append((idx / fps, tuple(float(v) for v in dets[0].box) if dets else None))
+            box = tuple(float(v) for v in dets[0].box) if dets else None
+            if box is not None:
+                det_count += 1
+            # 相邻抽样帧 (0.5s 间隔) 的全局运动, 用于空档期间的篮筐位置传播
+            motion = None
+            kp, desc = orb.detectAndCompute(gray, None)
+            if (prev_kp is not None and desc is not None and prev_desc is not None
+                    and len(kp) > 10 and len(prev_kp) > 10):
+                matches = bf.match(prev_desc, desc)
+                if len(matches) >= 8:
+                    matches = sorted(matches, key=lambda m: m.distance)[:150]
+                    pa = np.float32([prev_kp[m.queryIdx].pt for m in matches])
+                    pb = np.float32([kp[m.trainIdx].pt for m in matches])
+                    M, mask = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC,
+                                                          ransacReprojThreshold=3)
+                    if M is not None and mask is not None and int(mask.sum()) >= 6:
+                        motion = M
+            raw.append((idx / fps, box, motion))
+            prev_kp, prev_desc = kp, desc
             idx += step
             if progress_callback and idx % (step * 40) == 0:
                 progress_callback(idx, total_frames)
         cap.release()
 
-        valid = [b for _, b in raw if b is not None]
-        if len(valid) < 5 or len(valid) < 0.2 * len(raw):
-            logger.info("hoop detection insufficient: %d/%d", len(valid), len(raw))
+        if det_count < 5:
+            logger.info("hoop detection insufficient: %d detections", det_count)
             return []
 
-        ts = [t for t, _ in raw]
-        boxes = [np.array(b) if b is not None else None for _, b in raw]
-        filled: List[Optional[np.ndarray]] = []
-        for i in range(len(boxes)):
-            if boxes[i] is not None:
-                filled.append(boxes[i])
-                continue
-            prev_v = next((boxes[j] for j in range(i - 1, max(-1, i - 12), -1) if boxes[j] is not None), None)
-            next_v = next((boxes[j] for j in range(i + 1, min(len(boxes), i + 12)) if boxes[j] is not None), None)
-            if prev_v is not None and next_v is not None:
-                filled.append((prev_v + next_v) / 2)
-            elif prev_v is not None:
-                filled.append(prev_v)
-            elif next_v is not None:
-                filled.append(next_v)
+        track: List[Tuple[float, Tuple[int, int, int, int]]] = []
+        last_box: Optional[list] = None
+        last_det_t: Optional[float] = None
+        for t, box, motion in raw:
+            if box is not None:
+                last_box = list(box)
+                last_det_t = t
+                track.append((t, tuple(int(round(v)) for v in box)))
+            elif last_box is not None and last_det_t is not None \
+                    and (t - last_det_t) <= HOOP_PREDICT_MAX_SEC:
+                if motion is not None:
+                    last_box = self._transform_box(last_box, motion)
+                track.append((t, tuple(int(round(v)) for v in last_box)))
             else:
-                filled.append(None)
-        smoothed: List[Optional[np.ndarray]] = []
-        for i in range(len(filled)):
-            window = [filled[j] for j in range(max(0, i - 2), min(len(filled), i + 3)) if filled[j] is not None]
-            smoothed.append(np.median(np.array(window), axis=0) if window else None)
-        return [(ts[i], tuple(int(v) for v in smoothed[i]))
-                for i in range(len(ts)) if smoothed[i] is not None]
+                last_box = None
+        logger.info("hoop track: %d samples (%d detections)", len(track), det_count)
+        return track
+
+    @staticmethod
+    def _transform_box(box, M: np.ndarray) -> list:
+        """用 2x3 仿射矩阵 (ORB 全局运动) 变换框。"""
+        x1, y1, x2, y2 = box
+        pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+        tr = pts @ M[:, :2].T + M[:, 2]
+        return [float(tr[:, 0].min()), float(tr[:, 1].min()),
+                float(tr[:, 0].max()), float(tr[:, 1].max())]
 
     @staticmethod
     def _net_from_hoop(hoop_box: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
@@ -343,9 +383,12 @@ class AdaptiveDetector:
         return ball_score >= ball_floor
 
     def _hoop_track_roi(self, track, t: float) -> Optional[Tuple[int, int, int, int]]:
+        """t 时刻的网 ROI; 该时刻无可靠篮筐位置 (超出范围/空档过大) -> None。"""
         if not track:
             return None
         ts = [x[0] for x in track]
+        if t < ts[0] - 1e-6 or t > ts[-1] + 1e-6:
+            return None
         if t <= ts[0]:
             box = track[0][1]
         elif t >= ts[-1]:
@@ -354,6 +397,8 @@ class AdaptiveDetector:
             i = int(np.searchsorted(ts, t))
             t0, b0 = track[i - 1]
             t1, b1 = track[i]
+            if t1 - t0 > 1.0:
+                return None  # 轨迹空档过大 (长时间没检测到篮筐), 不猜位置
             a = (t - t0) / max(1e-6, t1 - t0)
             box = tuple(int(b0[k] + (b1[k] - b0[k]) * a) for k in range(4))
         return self._net_from_hoop(box)
@@ -496,14 +541,22 @@ class AdaptiveDetector:
             scale = max(0.4, min(2.5, net_h / REF_NET_H))
             travel, down, med_area = self._travel_and_down_dynamic(video_path, fps, fi, track)
             ratio = (down / travel) if travel > 0 else 0.0
-            if not (travel >= TRAVEL_MIN * scale and down >= DOWN_MIN * scale
-                    and (ratio >= RATIO_MIN or e >= ENERGY_OVERRIDE)):
-                continue
+            traj_ok = (travel >= TRAVEL_MIN * scale and down >= DOWN_MIN * scale
+                       and (ratio >= RATIO_MIN or e >= ENERGY_OVERRIDE))
             if med_area > 0.62 and e < ENERGY_OVERRIDE:
                 continue  # 大面积扰动 = 人体蹭网
+
+            # 球验证: 轨迹通过的候选必做; 轨迹不通过但能量够强的峰也用球证据兜底 ——
+            # 动态小篮筐 ROI (15x22px) 上轨迹测量噪声大, 真实进球可能只因轨迹不达标
+            # 被漏掉; 球在筐边/下落 (ball_score >= 0.72) 是更强的进球信号。
             ball_score, ball_ev = 0.5, "skip"
-            if self.ball_mode != "off":
+            if self.ball_mode != "off" and (traj_ok or e >= BALL_OVERRIDE_MIN_ENERGY):
                 ball_score, ball_ev = self._verify_ball(video_path, fps, fi, roi_at)
+            if not traj_ok:
+                if self.ball_mode == "off":
+                    continue
+                if e < BALL_OVERRIDE_MIN_ENERGY or ball_score < BALL_OVERRIDE_SCORE:
+                    continue
             # 优先召回: 高能量保留; 仅"能量弱 + 完全无球"才剔除 (与静态路径同一门控)
             if not self._gate_keep(self.ball_mode, ball_score, e,
                                    self.gate_ball_floor, self.gate_energy_keep):
@@ -516,10 +569,27 @@ class AdaptiveDetector:
                 frame_idx=fi, timestamp=t, confidence=conf, method="adaptive",
                 detail={"energy": round(e, 2), "travel": round(travel, 1),
                         "down": round(down, 1), "ratio": round(ratio, 2),
-                        "area": round(med_area, 2), "ball": ball_ev},
+                        "area": round(med_area, 2), "ball": ball_ev,
+                        "traj_ok": traj_ok},
             ))
         logger.info("dynamic: %d events after verification", len(events))
-        return events
+        # 同一进球的多个相邻峰合并 (保留置信度更高者)
+        deduped = self._merge_nearby_events(events, DYNAMIC_EVENT_MERGE_SEC)
+        logger.info("dynamic: %d events after merge", len(deduped))
+        return deduped
+
+    @staticmethod
+    def _merge_nearby_events(events: List[ShotEvent], gap_sec: float) -> List[ShotEvent]:
+        """时间间隔 <= gap_sec 的事件合并为一个 (保留置信度更高的)。"""
+        ordered = sorted(events, key=lambda ev: ev.timestamp)
+        merged: List[ShotEvent] = []
+        for ev in ordered:
+            if merged and ev.timestamp - merged[-1].timestamp <= gap_sec:
+                if ev.confidence > merged[-1].confidence:
+                    merged[-1] = ev
+            else:
+                merged.append(ev)
+        return merged
 
     # ================= 主入口 =================
     def detect_video(self, video_path: str, fps: float, sample_every: int = 1,

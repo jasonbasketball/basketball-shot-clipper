@@ -49,7 +49,7 @@ function usePersistedState<T extends string>(key: string, fallback: T): [T, Disp
 
 
 export function App() {
-  const [videoPath, setVideoPath] = usePersistedState('bsc.lastVideoPath', 'D:\\篮球视频.mp4')
+  const [videoPath, setVideoPath] = usePersistedState('bsc.lastVideoPath', '')
   const [outputDir, setOutputDir] = usePersistedState('bsc.lastOutputDir', 'D:\\篮球剪辑输出目录')
   const [sensitivity, setSensitivity] = usePersistedState<Sensitivity>('bsc.sensitivity', 'balanced')
   const [stage, setStage] = useState('准备启动')
@@ -219,7 +219,7 @@ export function App() {
   return (
     <main className="app-shell">
       <section className="hero-panel">
-        <p className="eyebrow">桌面视频分析 · v2.1 自适应</p>
+        <p className="eyebrow">桌面视频分析 · v2.2 自适应</p>
         <h1>篮球进球片段剪辑器</h1>
         <p className="hero-copy">导入篮球视频即可自动检测进球并剪出精彩片段，支持固定机位与手持动态机位。</p>
         <div className="hero-stats">
@@ -237,7 +237,7 @@ export function App() {
           </article>
         </div>
         <aside className="sample-hint">
-          <strong>验证样例：</strong> D:\\篮球视频.mp4
+          <strong>使用提示：</strong>手持/摇镜的动态机位视频会自动识别并跟踪篮筐，无需标定；固定机位首次处理时需框选一次篮筐网区。
         </aside>
       </section>
 
