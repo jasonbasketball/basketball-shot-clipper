@@ -10,7 +10,7 @@ contextBridge.exposeInMainWorld('basketballApp', {
   clearVideoRoi: async (videoPath: string) => ipcRenderer.invoke('clear-video-roi', videoPath),
   mediaUrl: (filePath: string) => {
     if (!filePath) return ''
-    return `bsclip://file/${filePath.replace(/\\/g, '/')}`
+    return `bsclip://file/${filePath.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')}`
   },
   onAnalysisProgress: (callback: (payload: {
     phase: string
@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('basketballApp', {
     ipcRenderer.invoke('rename-cluster', runId, clusterId, displayName),
   exportCluster: async (runId: string, clusterId: string, destinationDir: string) =>
     ipcRenderer.invoke('export-cluster', runId, clusterId, destinationDir),
+  exportSelection: async (runId: string, ids: string[]) => ipcRenderer.invoke('export-selection', runId, ids),
   listRuns: async () => ipcRenderer.invoke('list-runs'),
   chooseDirectory: async () => ipcRenderer.invoke('choose-directory'),
   chooseVideo: async () => ipcRenderer.invoke('choose-video'),

@@ -62,12 +62,12 @@ export function ProgressPanel({
         />
       </div>
 
-      <p className="progress-caption">{percent}% · {stage}</p>
+      <p role="status" className="progress-caption">{percent}% · {stage}</p>
       <ul className="phase-list">
         {phaseSteps.map((step, index) => {
           const isDone = percent >= step.threshold
           const nextThreshold = index + 1 < phaseSteps.length ? phaseSteps[index + 1].threshold : 100
-          const isActive = !isDone && status === 'running' && percent >= (index === 0 ? 0 : phaseSteps[index].threshold)
+          const isActive = !isDone && status === 'running' && percent >= (index === 0 ? 0 : phaseSteps[index - 1].threshold)
             && percent < nextThreshold
           return (
             <li key={step.label} className={`phase-chip ${isDone ? 'is-done' : ''} ${isActive ? 'is-active' : ''}`}>
@@ -77,9 +77,9 @@ export function ProgressPanel({
         })}
       </ul>
 
-      {typeof totalShots === 'number' ? <p className="status-line">检测到的进球数：{totalShots}</p> : null}
+      {typeof totalShots === 'number' ? <p className="status-line">候选回合数：{totalShots}</p> : null}
       {outputDirectory ? <p className="status-line">输出目录：{outputDirectory}</p> : null}
-      {concatenatedVideoPath ? <p className="status-line">复盘视频：{concatenatedVideoPath}</p> : null}
+
       <div className="button-row">
         <button
           className="secondary-button"
@@ -95,7 +95,7 @@ export function ProgressPanel({
           disabled={!concatenatedVideoPath}
           onClick={onOpenConcatenatedVideo}
         >
-          打开复盘视频
+          播放全部集锦
         </button>
         <button
           className="secondary-button"
@@ -104,7 +104,7 @@ export function ProgressPanel({
           onClick={onRecalibrate}
           title="删除当前视频的标定, 重新弹出标定对话框"
         >
-          重新选择 ROI
+          重新框选篮网
         </button>
       </div>
     </section>

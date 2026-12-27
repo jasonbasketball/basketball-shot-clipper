@@ -38,7 +38,6 @@ class AnalysisStorage:
         )
 
     def list_run_ids(self) -> list[str]:
-        return sorted(
-            metadata_path.parent.name
-            for metadata_path in self.base_dir.glob("*/metadata.json")
-        )
+        files = sorted(self.base_dir.glob("*/metadata.json"),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+        return [path.parent.name for path in files]

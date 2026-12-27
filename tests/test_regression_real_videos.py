@@ -69,6 +69,6 @@ def test_real_dynamic_video_detects_events():
     assert len(events) >= 3, f"动态视频检出不足: {len(events)}"
     # 至少一半事件带篮球证据或高能量 (误报防线仍然在工作)
     evidenced = [e for e in events
-                 if (e.detail or {}).get("ball", "").startswith(("ball", "in_basket"))
+                 if (e.detail or {}).get("ball", "").startswith(("ball", "in_basket", "score_rim"))
                  or (e.detail or {}).get("energy", 0) >= 13]
     assert len(evidenced) >= len(events) // 2

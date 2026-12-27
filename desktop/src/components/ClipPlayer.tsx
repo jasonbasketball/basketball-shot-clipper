@@ -3,6 +3,9 @@ import type { ClipSummary } from '../types'
 
 type ClipPlayerProps = {
   clip: ClipSummary
+  disabled?: boolean
+  chosen?: boolean
+  onChange?: () => void
   onPlay: (clip: ClipSummary) => void
 }
 
@@ -14,6 +17,8 @@ const formatTime = (seconds: number): string => {
 }
 
 const BALL_LABELS: Record<string, string> = {
+  score_rim: '比分变化 · 筐边动作',
+  score_review: '仅比分变化 · 待复核',
   ball_descend: '球下落',
   ball_in_basket: '球入筐',
   in_basket: '球入筐',
@@ -29,7 +34,7 @@ const BALL_LABELS: Record<string, string> = {
 /** 证据字符串带参数, 例如 "ball_descend(n=4,near=3)" / "ball_in_basket×2" */
 const evidenceKey = (raw: string): string => raw.split(/[（(×]/)[0].trim()
 
-export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
+export function ClipPlayer({ clip, onPlay, chosen, disabled, onChange }: ClipPlayerProps) {
   const fileName = clip.clipPath.split(/[\\/]/).pop() || clip.clipPath
   const thumbUrl = clip.thumbnailPath ? appApi.mediaUrl(clip.thumbnailPath) : ''
   const clipUrl = appApi.mediaUrl(clip.clipPath)
@@ -41,7 +46,10 @@ export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
   const ballLabel = ballKey ? (BALL_LABELS[ballKey] ?? null) : null
 
   return (
-    <li>
+    <li className={chosen === false ? 'not-selected' : ''}>
+      {onChange && <label className="pick" title="加入或移出精选">
+        <input type="checkbox" checked={chosen} disabled={disabled} onChange={onChange} aria-label={`选中片段 ${clip.shotIndex}`} />
+      </label>}
       <div
         className="clip-card"
         role="button"
@@ -53,7 +61,7 @@ export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
             onPlay(clip)
           }
         }}
-        title={fileName}
+        title={fileName} aria-label={`播放片段 ${clip.shotIndex}`}
       >
         <div className="clip-thumb">
           {thumbUrl ? (
@@ -65,7 +73,7 @@ export function ClipPlayer({ clip, onPlay }: ClipPlayerProps) {
             <div className="triangle" />
           </div>
           {confPct !== null && (
-            <span className="clip-conf" title="检测置信度">{confPct}%</span>
+            <span className="clip-conf" title="模型评分，仅供参考">{confPct}%</span>
           )}
         </div>
         <div className="clip-meta">

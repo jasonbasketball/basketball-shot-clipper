@@ -37,7 +37,7 @@ export function ClipModal({ clip, onClose }: ClipModalProps) {
         </div>
         <div className="modal-foot">
           <button className="secondary-button" type="button" onClick={() => appApi.openPath(clip.clipPath)}>
-            在文件夹中显示
+            用默认播放器打开
           </button>
         </div>
       </div>

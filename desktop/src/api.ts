@@ -1,4 +1,4 @@
-import type { AnalysisProgress } from './types'
+import type { AnalysisProgress, PrepareVideoResult } from './types'
 
 
 const getBridge = () => (typeof window === 'undefined' ? undefined : window.basketballApp)
@@ -19,7 +19,7 @@ export const appApi = {
   startAnalysis: async (videoPath: string, outputDir: string, sensitivity?: string) => {
     return requireBridge().startAnalysis(videoPath, outputDir, sensitivity ? { sensitivity } : {})
   },
-  prepareVideo: async (videoPath: string) => {
+  prepareVideo: async (videoPath: string): Promise<PrepareVideoResult> => {
     const bridge = getBridge()
     return bridge ? bridge.prepareVideo(videoPath) : { needs_calibration: false }
   },
@@ -47,6 +47,7 @@ export const appApi = {
     requireBridge().renameCluster(runId, clusterId, displayName),
   exportCluster: async (runId: string, clusterId: string, destinationDir: string) =>
     requireBridge().exportCluster(runId, clusterId, destinationDir),
+  exportSelection: async (runId: string, ids: string[]) => requireBridge().exportSelection(runId, ids),
   listRuns: async () => requireBridge().listRuns(),
   chooseDirectory: async () => requireBridge().chooseDirectory(),
   chooseVideo: async () => requireBridge().chooseVideo(),

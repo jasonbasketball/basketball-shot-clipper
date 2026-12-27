@@ -148,9 +148,9 @@ class TestBasketballShotClipper:
             with patch.object(clipper.shot_detector, "detect_video", return_value=fake_events), \
                  patch.object(clipper.clip_extractor, "extract_clips") as extract_mock, \
                  patch.object(clipper.concat_service, "concatenate_clips", return_value=str(Path(tmpdir) / "all_made_shots.mp4")):
-                def fake_extract(_video_path, _events, out_dir, prefix="shot", player_labels=None):
+                def fake_extract(_video_path, _events, out_dir, prefix="shot", player_labels=None, **kwargs):
                     label = Path(out_dir).name
-                    return [str(Path(tmpdir) / label / "shot_001.mp4")]
+                    return [str(Path(tmpdir) / label / f"shot_{kwargs['start_index']:03d}.mp4")]
 
                 extract_mock.side_effect = fake_extract
 
@@ -158,7 +158,7 @@ class TestBasketballShotClipper:
 
             clips = result["analysis_run"]["clips"]
             assert clips[0]["clip_path"].replace("\\", "/").endswith("person_02/shot_001.mp4")
-            assert clips[1]["clip_path"].replace("\\", "/").endswith("person_01/shot_001.mp4")
+            assert clips[1]["clip_path"].replace("\\", "/").endswith("person_01/shot_002.mp4")
 
     def test_analysis_run_uses_clustering_service_for_cluster_assignment(self):
         from unittest.mock import MagicMock
@@ -183,7 +183,7 @@ class TestBasketballShotClipper:
                  patch("src.pipeline.cluster_clip_embeddings", return_value={"clip-1": "person_01", "clip-2": "person_01"}) as cluster_mock, \
                  patch.object(clipper.clip_extractor, "extract_clips") as extract_mock, \
                  patch.object(clipper.concat_service, "concatenate_clips", return_value=str(Path(tmpdir) / "all_made_shots.mp4")):
-                def fake_extract(_video_path, events, out_dir, prefix="shot", player_labels=None):
+                def fake_extract(_video_path, events, out_dir, prefix="shot", player_labels=None, **kwargs):
                     return [str(Path(out_dir) / f"shot_{index + 1:03d}.mp4") for index, _ in enumerate(events)]
 
                 extract_mock.side_effect = fake_extract

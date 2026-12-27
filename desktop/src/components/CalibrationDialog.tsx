@@ -15,23 +15,27 @@ type Props = {
 
 
 const PRESET_SIZES: Array<{ label: string; w: number; h: number }> = [
-  { label: '小 (160×120)', w: 160, h: 120 },
-  { label: '中 (220×150)', w: 220, h: 150 },
-  { label: '大 (300×200)', w: 300, h: 200 }
+  { label: '小 (24×32)', w: 24, h: 32 },
+  { label: '中 (42×42)', w: 42, h: 42 },
+  { label: '大 (96×80)', w: 96, h: 80 }
 ]
 
 
 export function CalibrationDialog({ previewImage, autoSuggestion, warning, onConfirm, onCancel }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null)
+  const [, resized] = useState(0)
   const [box, setBox] = useState<{ cx: number; cy: number; w: number; h: number } | null>(null)
   const [preset, setPreset] = useState<number>(1)
-  const dragRef = useRef<{ mode: DragMode; startBox: typeof box; startMouse: { x: number; y: number } } | null>(null)
+  const dragRef = useRef<{ mode: DragMode; startBox: NonNullable<typeof box>; startMouse: { x: number; y: number } } | null>(null)
 
   useEffect(() => {
     const img = new Image()
     img.onload = () => setImgSize({ w: img.naturalWidth, h: img.naturalHeight })
     img.src = previewImage
+    const observer = new ResizeObserver(() => resized(n => n + 1))
+    if (containerRef.current) observer.observe(containerRef.current)
+    return () => observer.disconnect()
   }, [previewImage])
 
   useEffect(() => {
@@ -69,7 +73,7 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
   }
 
   const hitHandle = (px: number, py: number, b: { cx: number; cy: number; w: number; h: number }): DragMode => {
-    const H = 14 // 手柄命中半径 (像素原始坐标)
+    const H = Math.min(12, b.w * .38, b.h * .38)
     const corners = [
       { mode: 'resize-nw' as DragMode, x: b.cx - b.w / 2, y: b.cy - b.h / 2 },
       { mode: 'resize-ne' as DragMode, x: b.cx + b.w / 2, y: b.cy - b.h / 2 },
@@ -98,6 +102,7 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
       return
     }
     // 点击框外: 把框中心挪到点击位置 (新位置 = 自动)
+    setBox({ ...box, cx: clamp(pt.x, box.w / 2, imgSize.w - box.w / 2), cy: clamp(pt.y, box.h / 2, imgSize.h - box.h / 2) })
     dragRef.current = { mode: 'recenter', startBox: { ...box }, startMouse: pt }
     event.preventDefault()
   }
@@ -120,25 +125,15 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
       setBox({ ...box, cx: clamp(pt.x, box.w / 2, imgSize.w - box.w / 2), cy: clamp(pt.y, box.h / 2, imgSize.h - box.h / 2) })
       return
     }
-    if (drag.mode === 'resize-nw') {
-      const newCx = clamp(drag.startBox.cx + dx / 2, box.w / 4, imgSize.w - box.w / 4)
-      const newCy = clamp(drag.startBox.cy + dy / 2, box.h / 4, imgSize.h - box.h / 4)
-      setBox({ ...box, cx: newCx, cy: newCy })
-      return
-    }
-    if (drag.mode === 'resize-ne') {
-      const newCy = clamp(drag.startBox.cy + dy / 2, box.h / 4, imgSize.h - box.h / 4)
-      setBox({ ...box, cy: newCy })
-      return
-    }
-    if (drag.mode === 'resize-sw') {
-      const newCx = clamp(drag.startBox.cx + dx / 2, box.w / 4, imgSize.w - box.w / 4)
-      setBox({ ...box, cx: newCx })
-      return
-    }
-    if (drag.mode === 'resize-se') {
-      // 保持中心, 不动
-      return
+    if (drag.mode.startsWith('resize-')) {
+      const start = drag.startBox
+      const west = drag.mode.endsWith('w')
+      const north = drag.mode.includes('-n')
+      const anchorX = start.cx + (west ? 1 : -1) * start.w / 2
+      const anchorY = start.cy + (north ? 1 : -1) * start.h / 2
+      const x = west ? clamp(pt.x, 0, anchorX - 10) : clamp(pt.x, anchorX + 10, imgSize.w)
+      const y = north ? clamp(pt.y, 0, anchorY - 10) : clamp(pt.y, anchorY + 10, imgSize.h)
+      setBox({ cx: (x + anchorX) / 2, cy: (y + anchorY) / 2, w: Math.abs(x-anchorX), h: Math.abs(y-anchorY) })
     }
   }
 
@@ -156,7 +151,9 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
     setPreset(i)
     if (!imgSize || !box) return
     const sz = PRESET_SIZES[i]
-    setBox({ cx: box.cx, cy: box.cy, w: sz.w, h: sz.h })
+    const w = Math.min(sz.w, imgSize.w)
+    const h = Math.min(sz.h, imgSize.h)
+    setBox({ cx: clamp(box.cx, w/2, imgSize.w-w/2), cy: clamp(box.cy, h/2, imgSize.h-h/2), w, h })
   }
 
   const handleConfirm = () => {
@@ -213,10 +210,10 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
           {warning ? (
             <div className="calib-warning">{warning}</div>
           ) : (
-            <p>用下方框框住近筐的篮网（拖框可移动, 拖角缩放, 框外点击重新放置）.</p>
+            <p>请紧贴近筐的篮网框选。点击篮网中心可移动选框，拖动四角可调整大小。</p>
           )}
           {imgSize ? (
-            <p className="calib-hint">图像尺寸 {imgSize.w}×{imgSize.h}; 框中心 ({Math.round(box?.cx ?? 0)}, {Math.round(box?.cy ?? 0)}), 框尺寸 {Math.round(box?.w ?? 0)}×{Math.round(box?.h ?? 0)}</p>
+            <p className="calib-hint">图像尺寸 {imgSize.w}×{imgSize.h}，框中心 ({Math.round(box?.cx ?? 0)}, {Math.round(box?.cy ?? 0)}), 框尺寸 {Math.round(box?.w ?? 0)}×{Math.round(box?.h ?? 0)}</p>
           ) : null}
           <div className="calib-tools">
             <span className="calib-tools-label">框大小</span>
@@ -256,14 +253,14 @@ export function CalibrationDialog({ previewImage, autoSuggestion, warning, onCon
               <span className="calib-box-coords">
                 {roiToShow.x1},{roiToShow.y1} – {roiToShow.x2},{roiToShow.y2}
               </span>
-              {renderHandles(b)}
             </div>
           ) : null}
+          {renderHandles(b)}
         </div>
         <footer className="calib-footer">
           <span className="calib-status">
             {roiToShow
-              ? `当前 ROI: (${roiToShow.x1}, ${roiToShow.y1}) – (${roiToShow.x2}, ${roiToShow.y2})  尺寸 ${roiToShow.x2 - roiToShow.x1}×${roiToShow.y2 - roiToShow.y1}`
+              ? `当前范围 (${roiToShow.x1}, ${roiToShow.y1}) – (${roiToShow.x2}, ${roiToShow.y2})  尺寸 ${roiToShow.x2 - roiToShow.x1}×${roiToShow.y2 - roiToShow.y1}`
               : '请选择框尺寸'}
           </span>
           <div className="calib-actions">

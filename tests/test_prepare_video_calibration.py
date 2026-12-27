@@ -45,3 +45,14 @@ def test_prepare_video_missing_video_raises(tmp_path: Path):
     service = AnalysisService(config_path=_make_config(tmp_path), runs_dir=tmp_path / "runs")
     with pytest.raises(AnalysisServiceError):
         service.prepare_video(str(tmp_path / "不存在.mp4"))
+
+def test_saved_roi_uses_actual_frame_bounds(tmp_path: Path):
+    from tests.test_adaptive_detector import _write_synth_video
+    from src.services.analysis_service import AnalysisServiceError
+    video = _write_synth_video(tmp_path / "tripod.mp4", n_frames=30, shift_per_frame=0)
+    service = AnalysisService(config_path=_make_config(tmp_path), runs_dir=tmp_path / "runs")
+    with pytest.raises(AnalysisServiceError):
+        service.save_pending_roi(video, -5, 5, 40, 30)
+    service.save_pending_roi(video, 8, 15, 40, 55)
+    reopened = AnalysisService(config_path=service.config_path, runs_dir=tmp_path / "runs")
+    assert reopened.prepare_video(video)["needs_calibration"] is False

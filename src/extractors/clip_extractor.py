@@ -24,6 +24,20 @@ class ClipExtractor:
         self.output_codec = output_codec
         self.output_fps = output_fps
 
+    def clip_window(self, timestamp, previous=None, following=None):
+        """相邻片段重叠时在两球之间按预留时长比例切开，保留两个进球。"""
+        before, after = self.before_seconds, self.after_seconds
+        span = before + after
+        if min(before, after) < 0 or span <= 0:
+            raise ValueError("片段前后时长必须非负且总时长大于零")
+        start = max(0.0, timestamp - before)
+        end = timestamp + after
+        if previous is not None and timestamp - previous < span:
+            start = max(start, previous + (timestamp - previous) * after / span)
+        if following is not None and following - timestamp < span:
+            end = min(end, timestamp + (following - timestamp) * after / span)
+        return start, end - start
+
     def extract_clips(
         self,
         video_path: str,
@@ -31,6 +45,9 @@ class ClipExtractor:
         output_dir: str,
         player_labels: Optional[dict] = None,
         prefix: str = "shot",
+        start_index: int = 1,
+        previous: Optional[float] = None,
+        following: Optional[float] = None,
     ) -> List[str]:
         """批量截取进球片段
 
@@ -48,17 +65,20 @@ class ClipExtractor:
         output_paths: List[str] = []
 
         for i, event in enumerate(events):
-            start_time = max(0, event.timestamp - self.before_seconds)
-            duration = self.before_seconds + self.after_seconds
+            start_time, duration = self.clip_window(
+                event.timestamp,
+                events[i-1].timestamp if i else previous,
+                events[i+1].timestamp if i+1 < len(events) else following,
+            )
 
             # 确定球员标签
-            player_tag = "unknown"
+            player_tag = ""
             if player_labels and event.frame_idx in player_labels:
-                player_tag = player_labels[event.frame_idx]
+                player_tag = "_" + str(player_labels[event.frame_idx])
 
             # 文件名
             filename = (
-                f"{prefix}_{i + 1:03d}_{player_tag}"
+                f"{prefix}_{start_index + i:03d}{player_tag}"
                 f"_t{event.timestamp:.1f}s.mp4"
             )
             output_path = str(output_dir_path / filename)
@@ -87,8 +107,7 @@ class ClipExtractor:
         Returns:
             成功时返回输出路径，失败返回 None
         """
-        start_time = max(0, timestamp - self.before_seconds)
-        duration = self.before_seconds + self.after_seconds
+        start_time, duration = self.clip_window(timestamp)
 
         success = self._extract_one(
             video_path, start_time, duration, output_path
@@ -100,7 +119,7 @@ class ClipExtractor:
         video_path: str,
         timestamp: float,
         output_path: str,
-        width: int = 320,
+        width: int = 480,
     ) -> Optional[str]:
         """在进球时刻抽一帧作为缩略图 (jpg)。失败返回 None, 不阻断主流程。"""
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -150,12 +169,14 @@ class ClipExtractor:
             "-i", str(video_path),      # 重编码模式下输入 seek 同样是帧精确
             "-t", str(duration),
             "-c:v", vcodec,
-            "-preset", "fast",
-            "-crf", "23",
-            "-r", str(self.output_fps),
-            "-c:a", "aac",                # 保留音频
-            "-b:a", "128k",
-            "-avoid_negative_ts", "make_zero",
+            "-map", "0:v:0", "-map", "0:a:0?",
+            *([] if vcodec == "copy" else [
+                "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-r", str(self.output_fps),
+            ]),
+            "-c:a", "aac", "-b:a", "160k",
+            "-af", f"afade=t=in:d=0.04,afade=t=out:st={max(0, duration-.07):.4f}:d=0.07",
+            "-movflags", "+faststart",
             "-loglevel", "error",
             str(output_path),
         ]
@@ -165,7 +186,7 @@ class ClipExtractor:
             if result.returncode != 0:
                 print(f"  FFmpeg error: {result.stderr[:200]}")
                 return False
-            return True
+            return Path(output_path).is_file() and Path(output_path).stat().st_size > 0
         except FileNotFoundError:
             print("  Error: ffmpeg not found. Please install ffmpeg.")
             return False

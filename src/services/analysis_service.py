@@ -1,5 +1,7 @@
 """桌面端可调用的分析服务层。"""
 import logging
+import re
+from datetime import datetime
 import shutil
 import tempfile
 from pathlib import Path
@@ -57,53 +59,22 @@ class AnalysisService:
         stem = Path(video_path).stem
         shot_cfg = self.clipper.config.get("shot_detection", {})
         per_video = shot_cfg.get("per_video", {})
-        default_segs = shot_cfg.get("default_segments") or shot_cfg.get("segments") or []
-
-        # 1. per_video 命中 -> 但要做 sanity check (用户上次可能框大了或偏了)
-        existing = per_video.get(stem)
-        if existing:
-            roi_list = existing[0].get("roi", []) if isinstance(existing, list) and existing else []
-            if len(roi_list) == 4:
-                x1, y1, x2, y2 = roi_list
-                w = x2 - x1
-                h = y2 - y1
-                cx = (x1 + x2) / 2
-                cy = (y1 + y2) / 2
-                # 典型近筐网 ROI 20-60px 宽, 不应太大
-                too_big = w > 200 or h > 120
-                # 偏离 default_segments 任一段中心 > 200 -> 大概率框错地方
-                if default_segs:
-                    far_from_default = True
-                    for seg in default_segs:
-                        sroi = seg.get("roi", [0, 0, 0, 0])
-                        if len(sroi) != 4:
-                            continue
-                        scx = (sroi[0] + sroi[2]) / 2
-                        scy = (sroi[1] + sroi[3]) / 2
-                        if abs(cx - scx) < 200 and abs(cy - scy) < 120:
-                            far_from_default = False
-                            break
-                if too_big or (default_segs and far_from_default):
-                    logger.warning(
-                        "per_video[%s] ROI 看起来不靠谱 (w=%d, h=%d, too_big=%s, far=%s) -> 要求重新标定",
-                        stem, w, h, too_big, far_from_default
-                    )
-                    if not Path(video_path).is_file():
-                        raise AnalysisServiceError("video_not_found", f"Video file not found: {video_path}")
-                    preview = self._extract_preview_frame(video_path)
-                    return {
-                        "needs_calibration": True,
-                        "video_stem": stem,
-                        "preview_image": preview["data_url"],
-                        "preview_path": preview["path"],
-                        "auto_suggestion": None,
-                        "warning": f"上次保存的 ROI (宽{w}×高{h}) 看起来不对, 请重新框选近筐.",
-                    }
-            return {"needs_calibration": False, "source": "per_video", "video_stem": stem}
-
-        # 2. 未标定: adaptive 方法先做相机运动预检 —— 动态机位自动跟踪篮筐, 免标定
         if not Path(video_path).is_file():
             raise AnalysisServiceError("video_not_found", f"Video file not found: {video_path}")
+
+        # 其他球场的近筐位置可以完全不同。只按当前帧尺寸检查所有已保存的框。
+        existing = per_video.get(stem)
+        if existing:
+            width, height = self._frame_size(video_path)
+            if all(self._valid_roi(seg.get("roi", []), width, height) for seg in existing):
+                return {"needs_calibration": False, "source": "per_video", "video_stem": stem}
+            preview = self._extract_preview_frame(video_path)
+            return {
+                "needs_calibration": True, "video_stem": stem,
+                "preview_image": preview["data_url"], "preview_path": preview["path"],
+                "auto_suggestion": None,
+                "warning": "上次保存的选框超出当前画面或太小，请重新框选篮网。",
+            }
 
         method = shot_cfg.get("method", "")
         if method == "adaptive":
@@ -133,8 +104,25 @@ class AnalysisService:
             "auto_suggestion": None,  # 不再自动识别 (既慢又不准)
         }
 
+    @staticmethod
+    def _frame_size(video_path):
+        cap = cv2.VideoCapture(video_path)
+        try:
+            return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        finally:
+            cap.release()
+
+    @staticmethod
+    def _valid_roi(roi, width, height):
+        if not isinstance(roi, (list, tuple)) or len(roi) != 4:
+            return False
+        x1, y1, x2, y2 = roi
+        return 0 <= x1 <= x2 - 8 and x2 <= width and 0 <= y1 <= y2 - 8 and y2 <= height
+
     def save_pending_roi(self, video_path: str, x1: int, y1: int, x2: int, y2: int) -> dict[str, Any]:
         """把用户框选的网 ROI 写入 config.yaml 的 per_video[stem]."""
+        if not self._valid_roi([x1, y1, x2, y2], *self._frame_size(video_path)):
+            raise AnalysisServiceError("invalid_roi", "选框应在画面内，且宽高至少为 8 像素。")
         stem = Path(video_path).stem
         cfg = load_config(self.config_path)
         shot = cfg.setdefault("shot_detection", {})
@@ -296,10 +284,24 @@ class AnalysisService:
     ) -> dict[str, Any]:
         resolved_output_dir = None
         if output_dir:
-            import time as _t
+            if not Path(video_path).is_file():
+                raise AnalysisServiceError("video_not_found", "找不到原始录像，请重新选择。")
             stem = Path(video_path).stem
-            ts = _t.strftime("%Y%m%d_%H%M%S")
-            resolved_output_dir = str(Path(output_dir) / f"{stem}_{ts}")
+            if re.fullmatch(r"[0-9a-fA-F]{24,}", stem):
+                stem = "录像_" + stem[:8]
+            ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            root = Path(output_dir).resolve()
+            for attempt in range(1000):
+                suffix = f"_{attempt+1}" if attempt else ""
+                dest = root / f"{ts}_{stem[:64]}{suffix}"
+                try:
+                    dest.mkdir(parents=True)
+                except FileExistsError:
+                    continue
+                resolved_output_dir = str(dest)
+                break
+            else:
+                raise AnalysisServiceError("output_busy", "无法创建独立输出目录，请更换位置。")
 
         result = self.clipper.process(
             video_path=video_path,
@@ -342,6 +344,34 @@ class AnalysisService:
         )
         self.storage.save_run(updated_run)
         return {"ok": True, "clusterId": cluster_id, "displayName": display_name}
+
+    def export_selection(self, run_id: str, clip_ids: list[str]) -> dict[str, Any]:
+        """只接受本次运行中存在的片段 ID，按原片顺序另存，不改动全量集锦。"""
+        if Path(run_id).name != run_id or run_id in ("", ".", ".."):
+            raise RunNotFoundError(run_id)
+        run = self.require_run(run_id)
+        ids = set(clip_ids)
+        clips = [c for c in sorted(run.clips, key=lambda c: c.shot_index) if c.clip_id in ids]
+        if not run.output_dir or not clips or len(clips) != len(ids):
+            raise AnalysisServiceError("invalid_selection", "请选择当前剪辑中的有效片段。")
+        if not all(Path(c.clip_path).is_file() for c in clips):
+            raise AnalysisServiceError("missing_clip", "部分片段已移动或删除，请重新选择。")
+        # Windows 时钟精度不保证连续两次调用的时间戳不同，独占创建再交给 FFmpeg。
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        for index in range(1, 1001):
+            suffix = f"_{index}" if index > 1 else ""
+            target = Path(run.output_dir) / f"精选_{len(clips)}段_{stamp}{suffix}.mp4"
+            try:
+                target.touch(exist_ok=False)
+            except FileExistsError:
+                continue
+            try:
+                path = self.clipper.concat_service.concatenate_clips([c.clip_path for c in clips], target)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+            return {"ok": True, "path": path, "count": len(clips)}
+        raise AnalysisServiceError("output_busy", "无法新建精选集，请稍后重试。")
 
     def export_cluster(self, run_id: str, cluster_id: str, destination_dir: str | Path) -> dict[str, Any]:
         run = self.require_run(run_id)

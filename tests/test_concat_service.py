@@ -63,6 +63,7 @@ def test_concat_service_builds_ffmpeg_concat_list(tmp_path: Path, monkeypatch):
 
     def fake_run(command, capture_output, text, check):
         command_capture["command"] = command
+        command_capture["list"] = Path(command[command.index("-i")+1]).read_text(encoding="utf-8")
         output.write_bytes(b"joined")
 
         class Result:
@@ -76,9 +77,8 @@ def test_concat_service_builds_ffmpeg_concat_list(tmp_path: Path, monkeypatch):
     result = service.concatenate_clips([str(clip_a), str(clip_b)], output)
 
     assert result == str(output)
-    concat_list = tmp_path / "joined.concat.txt"
-    assert concat_list.exists()
-    contents = concat_list.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.concat.txt"))
+    contents = command_capture["list"]
     # ffmpeg concat 列表统一用正斜杠路径 (服务内部规范化)
     assert f"file '{clip_a.as_posix()}'" in contents
     assert f"file '{clip_b.as_posix()}'" in contents

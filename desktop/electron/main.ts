@@ -12,8 +12,8 @@ const desktopRoot = isPackaged
   : path.resolve(__dirname, '../..')
 const repoRoot = path.resolve(desktopRoot, '..')
 const rendererDistPath = isPackaged
-  ? path.join(process.resourcesPath, 'app.asar', 'dist', 'index.html')
-  : path.join(desktopRoot, 'dist', 'index.html')
+  ? path.join(process.resourcesPath, 'app.asar', 'renderer', 'index.html')
+  : path.join(desktopRoot, 'renderer', 'index.html')
 
 const getBundledPythonPath = (): string | null => {
   if (!isPackaged) return null
@@ -300,6 +300,9 @@ const resolvePythonCommand = async (): Promise<PythonRuntime> => {
   if (!fs.existsSync(packagedConfigPath)) {
     packagedConfigPath = path.join(packagedRoot, 'config.yaml')
   }
+  const workspace = 'D:\\篮球剪辑\\02_剪辑成片'
+  const runsDirectory = fs.existsSync(workspace) ? path.join(workspace, '.剪辑记录')
+    : path.join(app.getPath('userData'), 'analysis_runs')
   const packagedRequirementsPath = path.join(packagedRoot, 'requirements.txt')
   const cwd = fs.existsSync(packagedRoot) ? packagedRoot : process.resourcesPath
   const availablePython = await findAvailablePython(getPackagedPythonCandidates(), cwd)
@@ -323,7 +326,7 @@ const resolvePythonCommand = async (): Promise<PythonRuntime> => {
   return {
     command: availablePython.command,
     preArgs: availablePython.preArgs,
-    argsPrefix: [backendEntry, '--config', packagedConfigPath],
+    argsPrefix: [backendEntry, '--config', packagedConfigPath, '--runs-dir', runsDirectory],
     cwd,
     requirementsPath: packagedRequirementsPath,
     pythonHome: availablePython.bundled ? path.dirname(availablePython.command) : undefined,
@@ -486,7 +489,9 @@ const runPythonCommand = async (args: string[], options: RunProcessOptions = {})
 const createWindow = () => {
   const window = new BrowserWindow({
     width: 1280,
-    height: 840,
+    height: 860,
+    autoHideMenuBar: true,
+    backgroundColor: '#101415',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -575,6 +580,12 @@ app.whenReady().then(() => {
       destinationDir,
     ]),
   )
+  ipcMain.handle('export-selection', async (_event, runId: string, ids: string[]) => {
+    if (!Array.isArray(ids) || !ids.length || !ids.every(id => /^clip-\d+$/.test(id))) {
+      throw new Error('请选择要导出的片段')
+    }
+    return runPythonCommand(['export-selection', '--run-id', runId, ...ids.flatMap(id => ['--clip-id', id])])
+  })
   ipcMain.handle('list-runs', async () => runPythonCommand(['list-runs']))
   ipcMain.handle('prepare-video', async (_event, videoPath: string) => {
     return runPythonCommand(['prepare-video', '--video-path', videoPath])
@@ -610,7 +621,8 @@ app.whenReady().then(() => {
     return response.filePaths[0]
   })
   ipcMain.handle('open-path', async (_event, targetPath: string) => {
-    await shell.openPath(targetPath)
+    const error = await shell.openPath(targetPath)
+    if (error) throw new Error(error)
   })
   createWindow()
 })

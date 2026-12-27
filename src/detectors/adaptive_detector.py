@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -102,7 +103,8 @@ def classify_camera_motion(video_path: str, sample_fps: float = 4.0,
     idx = 0
     n_checked = 0
     while idx < total and n_checked < max_checks:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        if idx and not all(cap.grab() for _ in range(step-1)):
+            break
         ok, frame = cap.read()
         if not ok:
             break
@@ -126,6 +128,14 @@ def classify_camera_motion(video_path: str, sample_fps: float = 4.0,
     return mode, p50, frac_big
 
 
+def _portion(callback, start, span):
+    """把独立阶段的完成数映射至千分制的检测进度。"""
+    def notify(current, total):
+        if callback:
+            callback(round(start + span * current / max(1, total)), 1000)
+    return notify
+
+
 class AdaptiveDetector:
     """自适应进球检测器。
 
@@ -134,7 +144,8 @@ class AdaptiveDetector:
     """
 
     def __init__(self, segments: Optional[List] = None, models_dir: str = ".",
-                 sensitivity: str = "balanced"):
+                 sensitivity: str = "balanced", broadcast: bool = True):
+        self.broadcast = broadcast
         self.segments_input = [(u, tuple(int(v) for v in roi)) for u, roi in (segments or [])]
         self.models_dir = models_dir
         preset = SENSITIVITY_PRESETS.get(sensitivity, SENSITIVITY_PRESETS["balanced"])
@@ -190,6 +201,7 @@ class AdaptiveDetector:
         cap = cv2.VideoCapture(video_path)
         cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
         ball_pts: List[Tuple[int, float, float]] = []
+        relative = []  # 移动机位使用相对于篮筐的位置，排除摇镜和画面远端的传球
         in_basket = 0
         for fi in range(f0, f1 + 1):
             ok, frame = cap.read()
@@ -199,6 +211,16 @@ class AdaptiveDetector:
                 continue
             dets = self._ball_model.detect(frame)
             for d in dets:
+                if self.camera_mode == "dynamic" and d.cls in BALL_CLASSES:
+                    net = roi_at(fi / fps)
+                    if net is None:
+                        continue
+                    x1, y1, x2, y2 = net
+                    dx = ((d.box[0] + d.box[2]) - (x1+x2)) / (2*max(8, x2-x1))
+                    dy = ((d.box[1] + d.box[3])/2 - y1) / max(8, y2-y1)
+                    if abs(dx) > 1.8 or not -2.8 <= dy <= 2:
+                        continue
+                    relative.append((fi, dx, dy))
                 if d.cls == BALL_IN_BASKET_CLASS:
                     in_basket += 1
                 elif d.cls in BALL_CLASSES:
@@ -209,6 +231,14 @@ class AdaptiveDetector:
 
         if in_basket >= 1:
             return 1.0, f"ball_in_basket×{in_basket}"
+        if self.camera_mode == "dynamic":
+            near = [(f, y) for f, x, y in relative if abs(x) <= .85 and -.9 <= y <= 1.25]
+            if any(0 < f2-f <= .55*fps and y < .1 and y2 > .15 and y2-y > .35
+                   for f, y in near for f2, y2 in near):
+                return .9, f"ball_descend(near={len(near)})"
+            if len({f for f, _ in near}) >= 2:
+                return .72, f"ball_near_net(near={len(near)})"
+            return (.5, "ball_sparse") if relative else (.1, "no_ball")
         if len(ball_pts) >= 3:
             ys = [p[2] for p in ball_pts]
             k = max(1, len(ys) // 3)
@@ -241,7 +271,7 @@ class AdaptiveDetector:
             seg_tuples = self.segments_input
         ripple = NetRippleDetector(seg_tuples)
         base_events: List[RippleShotEvent] = ripple.detect_video(
-            video_path, fps, progress_callback=progress_callback)
+            video_path, fps, progress_callback=_portion(progress_callback, 0, 620))
 
         def roi_at(t: float):
             seg = ripple._segment_for(t)
@@ -249,7 +279,9 @@ class AdaptiveDetector:
 
         events: List[ShotEvent] = []
         n_rejected = 0
-        for e in base_events:
+        report = _portion(progress_callback, 620, 380)
+        for index, e in enumerate(base_events):
+            report(index, len(base_events))
             ball_score, ball_ev = 0.5, "skip"
             if self.ball_mode != "off":
                 ball_score, ball_ev = self._verify_ball(video_path, fps, e.frame_idx, roi_at)
@@ -297,7 +329,8 @@ class AdaptiveDetector:
         det_count = 0
         idx = 0
         while idx < total_frames:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            if idx and not all(cap.grab() for _ in range(step-1)):
+                break
             ok, frame = cap.read()
             if not ok:
                 break
@@ -386,15 +419,16 @@ class AdaptiveDetector:
         """t 时刻的网 ROI; 该时刻无可靠篮筐位置 (超出范围/空档过大) -> None。"""
         if not track:
             return None
-        ts = [x[0] for x in track]
-        if t < ts[0] - 1e-6 or t > ts[-1] + 1e-6:
+        if t < track[0][0] - 1e-6 or t > track[-1][0] + 1e-6:
             return None
-        if t <= ts[0]:
+        if t <= track[0][0]:
             box = track[0][1]
-        elif t >= ts[-1]:
+        elif t >= track[-1][0]:
             box = track[-1][1]
         else:
-            i = int(np.searchsorted(ts, t))
+            i = bisect_left(track, (t,))
+            if track[i][0] == t:
+                return self._net_from_hoop(track[i][1])
             t0, b0 = track[i - 1]
             t1, b1 = track[i]
             if t1 - t0 > 1.0:
@@ -491,14 +525,14 @@ class AdaptiveDetector:
     def _detect_dynamic(self, video_path: str, fps: float, total_frames: int,
                         progress_callback=None) -> List[ShotEvent]:
         self._cb(progress_callback, "篮筐定位", 0, 1)
-        track = self._track_hoop(video_path, fps, total_frames, progress_callback)
+        track = self._track_hoop(video_path, fps, total_frames, _portion(progress_callback, 0, 400))
         self._cb(progress_callback, "篮筐定位", 1, 1)
         if not track:
             logger.warning("动态机位篮筐跟踪失败: 请确保画面中篮筐可见")
             return []
 
         self._cb(progress_callback, "进球检测", 0, total_frames)
-        energy = self._scan_energy_dynamic(video_path, fps, total_frames, track, progress_callback)
+        energy = self._scan_energy_dynamic(video_path, fps, total_frames, track, _portion(progress_callback, 400, 250))
         self._cb(progress_callback, "进球检测", total_frames, total_frames)
 
         if len(energy) == 0:
@@ -532,7 +566,9 @@ class AdaptiveDetector:
             return self._hoop_track_roi(track, t)
 
         events: List[ShotEvent] = []
-        for fi, e in merged:
+        report = _portion(progress_callback, 650, 350)
+        for index, (fi, e) in enumerate(merged):
+            report(index, len(merged))
             t = fi / fps
             net = roi_at(t)
             if net is None:
@@ -552,6 +588,8 @@ class AdaptiveDetector:
             ball_score, ball_ev = 0.5, "skip"
             if self.ball_mode != "off" and (traj_ok or e >= BALL_OVERRIDE_MIN_ENERGY):
                 ball_score, ball_ev = self._verify_ball(video_path, fps, fi, roi_at)
+            if self.sensitivity == "strict" and self._ball_model is not None and ball_score < .9:
+                continue
             if not traj_ok:
                 if self.ball_mode == "off":
                     continue
@@ -609,6 +647,23 @@ class AdaptiveDetector:
             if self.camera_mode != "static":
                 logger.warning("dynamic camera but ONNX unavailable -> falling back to static path")
             return self._detect_static(video_path, real_fps, progress_callback)
+        if self.broadcast:
+            from .broadcast import find_updates, locate_plays
+            updates = find_updates(video_path, real_fps, total, _portion(progress_callback, 0, 250))
+            if updates:
+                self._ensure_models()
+                if self._hoop_model is not None:
+                    plays = locate_plays(video_path, real_fps, updates, self._hoop_model,
+                                         self.sensitivity, _portion(progress_callback, 250, 750))
+                    if plays:
+                        logger.info("直播比分变化 %s 次，找到 %s 个回合", len(updates), len(plays))
+                        return [ShotEvent(
+                            frame_idx=fi, timestamp=fi / real_fps,
+                            confidence=min(.96, .69 + score/210) if score else .61,
+                            detail={"ball": "score_rim" if score else "score_review",
+                                    "score_update": round(mark / real_fps, 2),
+                                    "rim_motion": round(score, 2)},
+                        ) for fi, mark, score in plays]
         return self._detect_dynamic(video_path, real_fps, total, progress_callback)
 
     @staticmethod

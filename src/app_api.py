@@ -15,11 +15,12 @@ def emit_json(payload: object) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["healthcheck", "list-runs", "start-analysis", "rename-cluster", "export-cluster", "prepare-video", "save-pending-roi", "clear-video-roi"])
+    parser.add_argument("command", choices=["healthcheck", "list-runs", "start-analysis", "rename-cluster", "export-cluster", "prepare-video", "save-pending-roi", "clear-video-roi", "export-selection"])
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--runs-dir", default=None)
     parser.add_argument("--video-path", default=None)
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--clip-id", action="append", default=[])
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--cluster-id", default=None)
     parser.add_argument("--display-name", default=None)
@@ -70,6 +71,12 @@ def main() -> None:
             if not args.run_id or not args.cluster_id or args.display_name is None:
                 raise ValueError("--run-id, --cluster-id, and --display-name are required for rename-cluster")
             emit_json(service.rename_cluster(args.run_id, args.cluster_id, args.display_name))
+            return
+
+        if args.command == "export-selection":
+            if not args.run_id or not args.clip_id:
+                raise ValueError("请选择至少一段视频")
+            emit_json(service.export_selection(args.run_id, args.clip_id))
             return
 
         if args.command == "export-cluster":

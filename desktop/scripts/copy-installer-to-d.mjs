@@ -5,11 +5,11 @@ import process from "node:process";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const desktopRoot = resolve(scriptDir, "..");
-const distDir = resolve(desktopRoot, "dist");
+const distDir = resolve(desktopRoot, "release");
 
 const targetDir = process.platform === "win32"
-  ? "D:\\BasketballShotClipper_builds"
-  : "/mnt/d/BasketballShotClipper_builds";
+  ? "D:\\篮球剪辑/03_软件"
+  : "/mnt/d/篮球剪辑/03_软件";
 
 const installers = readdirSync(distDir)
   .filter((name) => name.toLowerCase().endsWith(".exe"))

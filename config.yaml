@@ -18,6 +18,7 @@ shot_detection:
   # 灵敏度: strict (更严格, 误报最少) / balanced (默认) / sensitive (宁多勿漏)
   sensitivity: "balanced"
   min_confidence: 0.60
+  broadcast: true  # 动态机位自动核验底部比分条，false 可始终使用网动检测
   # 网 ROI 标定 (供固定机位使用; 动态机位自动跟踪, 无需标定):
   # default_segments 按时间升序, 每段一个紧框住近筐篮网的 ROI [x1,y1,x2,y2]
   default_segments:
@@ -26,6 +27,16 @@ shot_detection:
     - until: null
       roi: [662, 156, 688, 184]
   per_video:
+    "2917c1306ca60dd7bd308509fef4b9ba":
+      - until: 450.0
+        roi: [752, 150, 796, 184]
+      - until: null
+        roi: [662, 156, 688, 184]
+    "49fcb2535756ebd3b6264a0a004d67d9":
+      - until: 450.0
+        roi: [752, 150, 796, 184]
+      - until: null
+        roi: [662, 156, 688, 184]
     # 示例: D:\篮球视频.mp4 (机位1, 中央彩色篮板)
     "篮球视频":
       - until: null
@@ -54,8 +65,8 @@ jersey_number:
 
 # 片段截取
 clip_extraction:
-  before_seconds: 3.0
-  after_seconds: 3.0
+  before_seconds: 4.5
+  after_seconds: 2.5
   min_clip_duration: 1.0
   output_codec: "h264"
   output_fps: 30

@@ -67,6 +67,7 @@ declare global {
       onAnalysisProgress: (callback: (payload: AnalysisProgress) => void) => () => void
       renameCluster: (runId: string, clusterId: string, displayName: string) => Promise<RenameClusterResult>
       exportCluster: (runId: string, clusterId: string, destinationDir: string) => Promise<ExportClusterResult>
+      exportSelection: (runId: string, ids: string[]) => Promise<{ path: string; count: number }>
       listRuns: () => Promise<AnalysisSummary[]>
       chooseDirectory: () => Promise<string | null>
       chooseVideo: () => Promise<string | null>

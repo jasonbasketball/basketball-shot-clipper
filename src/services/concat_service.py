@@ -1,5 +1,6 @@
 """片段拼接服务。"""
 import subprocess
+import tempfile
 from pathlib import Path
 
 from ..domain.models import AnalysisRun
@@ -17,19 +18,19 @@ class ConcatService:
     def concatenate_clips(self, clip_paths: list[str], output_path: str | Path) -> str:
         output_path = Path(output_path).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        concat_list_path = output_path.with_suffix(".concat.txt")
 
         concat_entries: list[str] = []
         for path in clip_paths:
             # Use absolute POSIX-style paths to avoid Windows concat demuxer
             # resolving relative paths against the list file directory.
             clip_path = Path(path).resolve()
-            concat_entries.append(f"file '{clip_path.as_posix()}'")
+            safe_path = clip_path.as_posix().replace("'", "'\\''")
+            concat_entries.append(f"file '{safe_path}'")
 
-        concat_list_path.write_text(
-            "\n".join(concat_entries),
-            encoding="utf-8",
-        )
+        with tempfile.NamedTemporaryFile("w", suffix=".concat.txt", dir=output_path.parent,
+                                         encoding="utf-8", delete=False) as manifest:
+            concat_list_path = Path(manifest.name)
+            manifest.write("\n".join(concat_entries))
 
         command = [
             "ffmpeg",
@@ -42,9 +43,13 @@ class ConcatService:
             str(concat_list_path),
             "-c",
             "copy",
+            "-movflags", "+faststart",
             str(output_path),
         ]
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr or "Failed to concatenate clips")
+        try:
+            result = subprocess.run(command, capture_output=True, text=False, check=False)
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.decode("utf8", "replace")[-1500:] or "拼接失败")
+        finally:
+            concat_list_path.unlink(missing_ok=True)
         return str(output_path)

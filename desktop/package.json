@@ -1,8 +1,8 @@
 {
   "name": "basketball-shot-clipper-desktop",
   "private": true,
-  "version": "2.2.0",
-  "description": "Basketball Shot Clipper — 篮球进球自动检测与剪辑 (v2.2 自适应: 固定+动态机位, 球验证降误报, 免标定动态剪辑)",
+  "version": "2.3.0",
+  "description": "Basketball Shot Clipper — 篮球进球自动检测与剪辑 (v2.3 直播比分辅助、分段复核与精选导出)",
   "author": "Basketball Shot Clipper Team",
   "type": "module",
   "scripts": {
@@ -38,7 +38,7 @@
     "appId": "com.hephaestus.basketball-shot-clipper",
     "productName": "Basketball Shot Clipper",
     "files": [
-      "dist/**/*",
+      "renderer/**/*",
       "build-electron/**/*",
       "package.json"
     ],
@@ -73,7 +73,8 @@
       }
     ],
     "directories": {
-      "buildResources": "buildResources"
+      "buildResources": "buildResources",
+      "output": "release"
     },
     "win": {
       "icon": "buildResources/icon.ico",

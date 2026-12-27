@@ -49,13 +49,14 @@ function usePersistedState<T extends string>(key: string, fallback: T): [T, Disp
 
 
 export function App() {
-  const [videoPath, setVideoPath] = usePersistedState('bsc.lastVideoPath', '')
-  const [outputDir, setOutputDir] = usePersistedState('bsc.lastOutputDir', 'D:\\篮球剪辑输出目录')
+  const [videoPath, setVideoPath] = usePersistedState<string>('bsc.videoV23', '')
+  const [outputDir, setOutputDir] = usePersistedState<string>('bsc.outputV23', 'D:\\篮球剪辑\\02_剪辑成片')
   const [sensitivity, setSensitivity] = usePersistedState<Sensitivity>('bsc.sensitivity', 'balanced')
   const [stage, setStage] = useState('准备启动')
   const [status, setStatus] = useState('idle')
   const [progressPercent, setProgressPercent] = useState(0)
   const [summary, setSummary] = useState<AnalysisSummary>(initialSummary)
+  const [history, setHistory] = useState<AnalysisSummary[]>([])
   const [calibration, setCalibration] = useState<CalibrationState>({
     open: false,
     previewImage: null,
@@ -63,14 +64,34 @@ export function App() {
     pendingVideoPath: '',
     warning: null
   })
-  const isRunning = status === 'running'
+  const isRunning = status === 'running' || status === 'preparing'
+  const restore = (run: AnalysisSummary) => {
+    setSummary(run)
+    setProgressPercent(100)
+    setStatus('completed')
+    setStage('已载入历史剪辑')
+    setVideoPath(run.sourceVideo)
+  }
+  useEffect(() => {
+    let cancelled = false
+    if (typeof window.basketballApp?.listRuns === 'function') {
+      appApi.listRuns().then(runs => {
+        if (cancelled) return
+        setHistory(runs)
+        const previous = runs.find(run => run.sourceVideo === videoPath)
+        if (previous) restore(previous)
+        else if (!videoPath && runs.length) restore(runs[0])
+      }).catch(() => { if (!cancelled) setStage('无法读取历史记录，可以开始新剪辑') })
+    }
+    return () => { cancelled = true }
+  }, [])
   const isStartDisabled = isRunning || videoPath.trim().length === 0 || outputDir.trim().length === 0
 
   useEffect(() => {
     const unsubscribe = appApi.onAnalysisProgress((payload) => {
       setStage(payload.phase || '处理中')
-      setProgressPercent(Math.max(0, Math.min(100, payload.progress || 0)))
-      if (payload.status) {
+      setProgressPercent(old => Math.max(old, Math.min(100, payload.progress || 0)))
+      if (payload.status && payload.status !== 'completed') {
         setStatus(payload.status)
       }
     })
@@ -93,6 +114,7 @@ export function App() {
     setProgressPercent(100)
     setStatus(nextSummary.status || 'completed')
     setSummary(nextSummary)
+    setHistory(old => [nextSummary, ...old.filter(r => r.runId !== nextSummary.runId)])
   }
 
   const handleStart = async () => {
@@ -100,6 +122,9 @@ export function App() {
       return
     }
     try {
+      setStatus('preparing')
+      setProgressPercent(0)
+      setStage('检查视频与机位')
       const prepared = await appApi.prepareVideo(videoPath)
       if (prepared && prepared.needs_calibration) {
         setCalibration({
@@ -162,6 +187,8 @@ export function App() {
   }
 
   const handleCalibrationCancel = () => {
+    setStatus('idle')
+    setStage('已取消标定')
     setCalibration({ open: false, previewImage: null, autoSuggestion: null, pendingVideoPath: '', warning: null })
   }
 
@@ -169,6 +196,10 @@ export function App() {
     const selectedVideo = await appApi.chooseVideo()
     if (selectedVideo) {
       setVideoPath(selectedVideo)
+      setSummary(initialSummary)
+      setStatus('idle')
+      setStage('准备启动')
+      setProgressPercent(0)
     }
   }
 
@@ -181,18 +212,25 @@ export function App() {
 
   const handleOpenOutputDirectory = async () => {
     if (summary.outputDirectory) {
-      await appApi.openPath(summary.outputDirectory)
+      await appApi.openPath(summary.outputDirectory).catch(e => setStage(String(e)))
     }
   }
 
   const handleOpenConcatenatedVideo = async () => {
     if (summary.concatenatedVideoPath) {
-      await appApi.openPath(summary.concatenatedVideoPath)
+      await appApi.openPath(summary.concatenatedVideoPath).catch(e => setStage(String(e)))
     }
   }
 
   const handleRename = async (clusterId: string, displayName: string) => {
-    await appApi.renameCluster(summary.runId, clusterId, displayName)
+    try {
+      await appApi.renameCluster(summary.runId, clusterId, displayName)
+    } catch (e) {
+      setStage(String(e))
+      return
+    }
+    setHistory(old => old.map(r => r.runId === summary.runId
+      ? { ...r, clusters: r.clusters.map(c => c.clusterId === clusterId ? { ...c, displayName } : c) } : r))
     setSummary((current) => ({
       ...current,
       clusters: current.clusters.map((cluster) =>
@@ -218,35 +256,37 @@ export function App() {
 
   return (
     <main className="app-shell">
-      <section className="hero-panel">
-        <p className="eyebrow">桌面视频分析 · v2.2 自适应</p>
-        <h1>篮球进球片段剪辑器</h1>
-        <p className="hero-copy">导入篮球视频即可自动检测进球并剪出精彩片段，支持固定机位与手持动态机位。</p>
-        <div className="hero-stats">
-          <article className="hero-stat-card">
-            <p className="hero-stat-label">当前状态</p>
-            <p className="hero-stat-value">{isRunning ? '剪辑中' : status === 'completed' ? '已完成' : '待开始'}</p>
-          </article>
-          <article className="hero-stat-card">
-            <p className="hero-stat-label">进球结果</p>
-            <p className="hero-stat-value">{summary.totalShots} 球</p>
-          </article>
-          <article className="hero-stat-card">
-            <p className="hero-stat-label">输出片段</p>
-            <p className="hero-stat-value">{summary.clips.length} 段</p>
-          </article>
+      <header className="mast">
+        <div>
+          <div className="eyebrow">Basketball Shot Clipper　/　2.3</div>
+          <h1>篮球进球片段剪辑器</h1>
+          <p>导入篮球视频即可自动检测进球并剪出精彩片段，支持固定机位与手持动态机位。</p>
         </div>
-        <aside className="sample-hint">
-          <strong>使用提示：</strong>手持/摇镜的动态机位视频会自动识别并跟踪篮筐，无需标定；固定机位首次处理时需框选一次篮筐网区。
-        </aside>
-      </section>
-
+        {history.length > 0 && <label className="history">历史剪辑
+          <select className="text-input" disabled={isRunning} value={summary.runId} onChange={e => {
+            const run = history.find(r => r.runId === e.target.value)
+            if (run) restore(run)
+          }}>
+            <option value="" disabled>选择已完成的剪辑</option>
+            {history.map(run => <option key={run.runId} value={run.runId}>
+              {run.runId} · {run.clips.length} 段
+            </option>)}
+          </select>
+        </label>}
+      </header>
       <section className="workspace-grid">
+        <aside className="sidebar">
         <ImportVideoForm
           videoPath={videoPath}
           outputDir={outputDir}
           sensitivity={sensitivity}
-          onVideoPathChange={setVideoPath}
+          onVideoPathChange={value => {
+            setVideoPath(value)
+            setSummary(initialSummary)
+            setStage('准备启动')
+            setStatus('idle')
+            setProgressPercent(0)
+          }}
           onOutputDirChange={setOutputDir}
           onSensitivityChange={setSensitivity}
           onChooseVideo={handleChooseVideo}
@@ -257,7 +297,7 @@ export function App() {
         />
         <ProgressPanel
           stage={stage}
-          status={status}
+          status={isRunning ? 'running' : status}
           progressPercent={progressPercent}
           totalShots={summary.totalShots}
           outputDirectory={summary.outputDirectory}
@@ -265,9 +305,15 @@ export function App() {
           onOpenOutputDirectory={handleOpenOutputDirectory}
           onOpenConcatenatedVideo={handleOpenConcatenatedVideo}
           onRecalibrate={handleRecalibrate}
-          canRecalibrate={Boolean(summary.sourceVideo) && status !== 'running'}
+          canRecalibrate={Boolean(summary.sourceVideo) && !isRunning && !summary.clips.some(c => c.ballEvidence?.startsWith('score_'))}
         />
+        </aside>
         <ClusterGroupList
+          key={summary.runId}
+          onSave={async ids => (await appApi.exportSelection(summary.runId, ids)).path}
+          onOpen={appApi.openPath}
+          emptyMessage={isRunning ? '正在分析录像，完成后会显示候选片段。' :
+            status === 'completed' ? '没有找到候选回合，可尝试灵敏模式或重新框选篮网。' : undefined}
           clusters={summary.clusters}
           clips={summary.clips}
           onRename={handleRename}

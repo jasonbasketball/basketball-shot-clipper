@@ -42,7 +42,8 @@ class BasketballShotClipper:
             # ONNX 模型目录: 开发环境=仓库根, 打包环境=resources/python
             models_dir = str(Path(__file__).resolve().parent.parent)
             self.shot_detector = AdaptiveDetector(
-                segments=default, models_dir=models_dir, sensitivity=sensitivity)
+                segments=default, models_dir=models_dir, sensitivity=sensitivity,
+                broadcast=shot_config.get("broadcast", True))
             self._shot_detector_default_segments = default
             self._per_video_segments = {
                 k: [(seg.get("until"), tuple(seg["roi"])) for seg in v]
@@ -138,7 +139,9 @@ class BasketballShotClipper:
         fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
         total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         capture.release()
-        duration = total_frames / fps if fps else 0.0
+        if total_frames < 1 or fps <= 0:
+            raise ValueError("无法读取视频，请检查文件是否完整、编码是否支持。")
+        duration = total_frames / fps
         self.logger.info(f"Video: {total_frames} frames, {fps:.1f} fps, {duration:.0f}s")
 
         # 解析当前视频要用的 segments: 优先 per_video, 次之 default_segments,
@@ -183,7 +186,8 @@ class BasketballShotClipper:
             progress_callback=lambda current, total: self._cb(progress_callback, "进球检测", current, total),
             max_frames=self.shot_max_frames,
         )
-        shot_events = [e for e in shot_events if e.confidence >= self.shot_min_confidence]
+        shot_events = sorted((e for e in shot_events if e.confidence >= self.shot_min_confidence),
+                             key=lambda e: e.timestamp)
         self._cb(progress_callback, "进球检测", max(total_frames, 1), max(total_frames, 1))
         self.logger.info(f"  Found {len(shot_events)} shots")
 
@@ -218,7 +222,7 @@ class BasketballShotClipper:
             self._cb(progress_callback, "拼接输出", 1, 1)
 
         analysis_run = AnalysisRun(
-            run_id=video_file.stem,
+            run_id=output_path.name or video_file.stem,
             source_video=str(video_file),
             display_name=video_file.stem,
             status="completed",
@@ -243,6 +247,8 @@ class BasketballShotClipper:
                     "t": round(event.timestamp, 1),
                     "frame": event.frame_idx,
                     "conf": round(event.confidence, 3),
+                    "evidence": (getattr(event, "detail", None) or {}).get("ball"),
+                    "score_update": (getattr(event, "detail", None) or {}).get("score_update"),
                 }
                 for index, event in enumerate(shot_events)
             ],
@@ -311,9 +317,12 @@ class BasketballShotClipper:
                 video_path,
                 [event],
                 str(shot_dir),
+                start_index=shot_index,
+                previous=shot_events[shot_index-2].timestamp if shot_index > 1 else None,
+                following=shot_events[shot_index].timestamp if shot_index < total_shots else None,
             )
             if not clip_paths:
-                continue
+                raise RuntimeError(f"第 {shot_index} 段导出失败，请检查 FFmpeg、输出目录和磁盘空间。")
 
             clip_id = f"clip-{shot_index}"
             clip_path = clip_paths[0]
